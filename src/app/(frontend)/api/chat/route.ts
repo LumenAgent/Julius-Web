@@ -13,6 +13,9 @@ export async function OPTIONS() {
   return corsPreflight()
 }
 
+export const maxDuration = 60
+export const dynamic = 'force-dynamic'
+
 const NVIDIA_URL = 'https://integrate.api.nvidia.com/v1/chat/completions'
 const NVIDIA_IMAGE_MODELS = [
   'https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-schnell',
@@ -244,7 +247,10 @@ function stripEmojis(text: string): string {
   return text.replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, '')
 }
 
-async function generateImageAsset(prompt: string, apiKey: string): Promise<string> {
+async function generateImageAsset(
+  prompt: string,
+  apiKey: string,
+): Promise<{ url: string; dataUrl: string }> {
   // 1. Fast, free, no-watermark official Black Forest Labs FLUX.1-schnell Space
   try {
     const startRes = await fetch(
@@ -275,7 +281,11 @@ async function generateImageAsset(prompt: string, apiKey: string): Promise<strin
                 const buf = Buffer.from(await imgRes.arrayBuffer())
                 const ext = fileUrl.toLowerCase().endsWith('.png') ? 'png' : 'webp'
                 const storedName = await saveGeneratedImage(buf, ext)
-                return `/api/files/${storedName}`
+                const mime = ext === 'png' ? 'image/png' : 'image/webp'
+                return {
+                  url: `/api/files/${storedName}`,
+                  dataUrl: `data:${mime};base64,${buf.toString('base64')}`,
+                }
               }
             }
           }
@@ -314,8 +324,12 @@ async function generateImageAsset(prompt: string, apiKey: string): Promise<strin
       }
       const b64 = data.artifacts?.[0]?.base64 ?? data.image ?? data.data?.[0]?.b64_json
       if (b64) {
-        const storedName = await saveGeneratedImage(b64, 'png')
-        return `/api/files/${storedName}`
+        const cleanB64 = b64.replace(/^data:image\/\w+;base64,/, '')
+        const storedName = await saveGeneratedImage(cleanB64, 'png')
+        return {
+          url: `/api/files/${storedName}`,
+          dataUrl: `data:image/png;base64,${cleanB64}`,
+        }
       }
     } catch {
       // Try next endpoint
@@ -900,22 +914,23 @@ export async function POST(request: Request) {
 
                 emit({ type: 'tool_start', tool: 'generate_image', query: prompt })
                 try {
-                  const url = await generateImageAsset(prompt, apiKey)
+                  const asset = await generateImageAsset(prompt, apiKey)
+                  emit({ type: 'file_asset', url: asset.url, dataUrl: asset.dataUrl })
                   const results: SearchResult[] = [
                     {
                       title: prompt,
-                      url,
+                      url: asset.url,
                       snippet: 'Generated with FLUX.1-schnell',
                       source: 'Image Studio',
-                      imageUrl: url,
+                      imageUrl: asset.url,
                     },
                   ]
                   emit({ type: 'tool_result', tool: 'generate_image', query: prompt, results })
-                  generatedImageFallback.push(`![${prompt}](${url})`)
+                  generatedImageFallback.push(`![${prompt}](${asset.url})`)
                   conversation.push({
                     role: 'tool',
                     tool_call_id: call.id,
-                    content: JSON.stringify({ prompt, imageUrl: url }),
+                    content: JSON.stringify({ prompt, imageUrl: asset.url }),
                   })
                 } catch (err) {
                   const msg = err instanceof Error ? err.message : 'Image generation failed'
@@ -947,8 +962,9 @@ export async function POST(request: Request) {
                 }
                 emit({ type: 'tool_start', tool: 'create_diagram', query: title })
                 try {
-                  const storedName = await saveDiagramPng(mermaid, title)
-                  const url = `/api/files/${storedName}`
+                  const diagram = await saveDiagramPng(mermaid, title)
+                  const url = `/api/files/${diagram.storedName}`
+                  emit({ type: 'file_asset', url, dataUrl: diagram.dataUrl })
                   emit({
                     type: 'tool_result',
                     tool: 'create_diagram',
@@ -1007,6 +1023,7 @@ export async function POST(request: Request) {
                     filename: pdf.displayName,
                     title,
                     pageCount: pdf.pageCount,
+                    dataUrl: pdf.dataUrl,
                   })
                   emit({
                     type: 'tool_result',

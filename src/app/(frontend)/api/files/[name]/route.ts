@@ -6,6 +6,8 @@ export async function OPTIONS() {
   return corsPreflight()
 }
 
+export const dynamic = 'force-dynamic'
+
 export async function GET(
   request: Request,
   context: { params: Promise<{ name: string }> },

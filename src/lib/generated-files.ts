@@ -1,4 +1,5 @@
 import fs from 'fs/promises'
+import os from 'os'
 import path from 'path'
 import crypto from 'crypto'
 import { jsPDF } from 'jspdf'
@@ -10,7 +11,10 @@ import { liteAdaptor } from 'mathjax-full/js/adaptors/liteAdaptor.js'
 import { RegisterHTMLHandler } from 'mathjax-full/js/handlers/html.js'
 import { AllPackages } from 'mathjax-full/js/input/tex/AllPackages.js'
 
-const FILES_DIR = path.join(process.cwd(), '.julius-files')
+let activeFilesDir =
+  process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
+    ? path.join(os.tmpdir(), 'julius-files')
+    : path.join(process.cwd(), '.julius-files')
 
 let mathDocument: ReturnType<typeof mathjax.document> | null = null
 let mathAdaptor: ReturnType<typeof liteAdaptor> | null = null
@@ -193,16 +197,30 @@ export async function renderMermaidToPng(
   }
 }
 
-export async function saveDiagramPng(code: string, title?: string): Promise<string> {
+export async function saveDiagramPng(
+  code: string,
+  title?: string,
+): Promise<{ storedName: string; dataUrl: string }> {
   const rendered = await renderMermaidToPng(code, title)
   if (!rendered) {
     throw new Error('Could not render diagram.')
   }
-  return saveGeneratedImage(rendered.data, 'png')
+  const storedName = await saveGeneratedImage(rendered.data, 'png')
+  return {
+    storedName,
+    dataUrl: `data:image/png;base64,${rendered.data.toString('base64')}`,
+  }
 }
 
-async function ensureDir() {
-  await fs.mkdir(FILES_DIR, { recursive: true })
+async function ensureDir(): Promise<string> {
+  try {
+    await fs.mkdir(activeFilesDir, { recursive: true })
+    return activeFilesDir
+  } catch {
+    activeFilesDir = path.join(os.tmpdir(), 'julius-files')
+    await fs.mkdir(activeFilesDir, { recursive: true })
+    return activeFilesDir
+  }
 }
 
 export function isSafeFilename(name: string): boolean {
@@ -210,20 +228,20 @@ export function isSafeFilename(name: string): boolean {
 }
 
 export function getStoredFilePath(name: string): string {
-  return path.join(FILES_DIR, name)
+  return path.join(activeFilesDir, name)
 }
 
 export async function saveGeneratedImage(
   data: string | Buffer,
   ext: 'png' | 'jpg' | 'webp' = 'png',
 ): Promise<string> {
-  await ensureDir()
+  const dir = await ensureDir()
   const buffer =
     typeof data === 'string'
       ? Buffer.from(data.replace(/^data:image\/\w+;base64,/, ''), 'base64')
       : data
   const filename = `img-${crypto.randomUUID().slice(0, 8)}.${ext}`
-  await fs.writeFile(path.join(FILES_DIR, filename), buffer)
+  await fs.writeFile(path.join(dir, filename), buffer)
   return filename
 }
 
@@ -271,8 +289,9 @@ export async function createPdfFile(input: {
   equationCount: number
   diagramCount: number
   charCount: number
+  dataUrl: string
 }> {
-  await ensureDir()
+  const dir = await ensureDir()
   const nonEmptySections = (input.sections ?? []).filter(
     (s) => (s.heading && s.heading.trim()) || (s.body && s.body.trim()),
   )
@@ -428,7 +447,8 @@ export async function createPdfFile(input: {
   const storedName = `${baseSlug}-${crypto.randomUUID().slice(0, 6)}.pdf`
   const displayName = `${baseSlug}.pdf`
   const arrayBuffer = doc.output('arraybuffer')
-  await fs.writeFile(path.join(FILES_DIR, storedName), Buffer.from(arrayBuffer))
+  const pdfBuffer = Buffer.from(arrayBuffer)
+  await fs.writeFile(path.join(dir, storedName), pdfBuffer)
 
   return {
     storedName,
@@ -438,5 +458,6 @@ export async function createPdfFile(input: {
     equationCount,
     diagramCount,
     charCount: totalChars,
+    dataUrl: `data:application/pdf;base64,${pdfBuffer.toString('base64')}`,
   }
 }

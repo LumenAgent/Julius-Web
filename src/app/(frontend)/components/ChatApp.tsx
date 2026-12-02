@@ -36,6 +36,23 @@ type PdfAttachment = {
   filename: string
   title: string
   pageCount: number
+  dataUrl?: string
+}
+
+function dataUrlToBlobUrl(dataUrl: string): string | null {
+  try {
+    const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/)
+    if (!match) return null
+    const mime = match[1]
+    const binary = atob(match[2])
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    return URL.createObjectURL(new Blob([bytes], { type: mime }))
+  } catch {
+    return null
+  }
 }
 
 type Message = {
@@ -202,13 +219,13 @@ function ModelSelector({
         onClick={() => setOpen(!open)}
         aria-expanded={open}
         aria-label="Choose model and thinking effort"
-        className="flex items-center gap-2 rounded-full border border-white/10 bg-white/4 px-3 py-1.5 text-xs font-bold text-alabaster transition hover:bg-graphite"
+        className="flex items-center gap-2 rounded-full border border-graphite/80 bg-slate/80 px-3 py-1.5 text-xs font-bold text-alabaster transition hover:bg-graphite"
       >
         {modelLabel}
         <I.ChevronDown size={13} />
       </button>
       {open && (
-        <div className="rise absolute left-0 top-full z-40 mt-2 w-64 rounded-xl border border-white/10 bg-slate p-2 shadow-2xl">
+        <div className="rise absolute left-0 top-full z-40 mt-2 w-64 rounded-xl border border-graphite/80 bg-slate p-2 shadow-2xl">
           <p className="px-2 pb-1.5 pt-1 text-[10px] font-bold uppercase tracking-[0.14em] text-titanium">
             Model
           </p>
@@ -228,7 +245,7 @@ function ModelSelector({
               {item.value === model && <I.CheckIcon size={15} className="text-gold" />}
             </button>
           ))}
-          <div className="my-2 border-t border-white/8" />
+          <div className="my-2 border-t border-graphite/70" />
           <div className="flex items-center justify-between px-2">
             <div>
               <p className="text-xs font-bold text-alabaster">Thinking effort</p>
@@ -244,7 +261,7 @@ function ModelSelector({
                 className={`rounded-lg border px-2.5 py-2 text-xs font-bold capitalize transition ${
                   effort === option
                     ? 'border-gold/60 bg-gold/10 text-alabaster'
-                    : 'border-white/8 text-titanium hover:bg-graphite hover:text-alabaster'
+                    : 'border-graphite/70 text-titanium hover:bg-graphite hover:text-alabaster'
                 }`}
               >
                 {option === 'off' ? 'Off' : option}
@@ -265,8 +282,8 @@ function AttachmentPreview({
   onRemove: () => void
 }) {
   return (
-    <div className="mb-3 flex w-fit max-w-full items-center gap-2 rounded-xl border border-white/10 bg-obsidian p-1.5 pr-2 text-xs text-titanium">
-      <div className="relative size-12 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-graphite">
+    <div className="mb-3 flex w-fit max-w-full items-center gap-2 rounded-xl border border-graphite/80 bg-obsidian p-1.5 pr-2 text-xs text-titanium">
+      <div className="relative size-12 shrink-0 overflow-hidden rounded-lg border border-graphite/80 bg-graphite">
         <Image
           src={attachment.dataUrl}
           alt={`Preview of ${attachment.name}`}
@@ -281,7 +298,7 @@ function AttachmentPreview({
         type="button"
         onClick={onRemove}
         aria-label="Remove attachment"
-        className="rounded-md p-1 text-titanium transition hover:bg-white/5 hover:text-alabaster"
+        className="rounded-md p-1 text-titanium transition hover:bg-graphite/50 hover:text-alabaster"
       >
         <I.CloseIcon size={14} />
       </button>
@@ -319,8 +336,8 @@ function ThreadMenu({
   return (
     <div
       ref={ref}
-      className={`group relative flex items-center rounded-lg transition hover:bg-white/5 ${
-        open ? 'z-20 bg-white/5' : active ? 'bg-white/5' : ''
+      className={`group relative flex items-center rounded-lg transition hover:bg-graphite/50 ${
+        open ? 'z-20 bg-graphite/50' : active ? 'bg-graphite/50' : ''
       }`}
     >
       <button
@@ -341,12 +358,12 @@ function ThreadMenu({
         }}
         aria-label={`Actions for ${thread.title}`}
         aria-expanded={open}
-        className="mr-1 grid size-7 shrink-0 place-items-center rounded-md text-titanium opacity-0 transition hover:bg-white/8 hover:text-alabaster group-hover:opacity-100 focus:opacity-100"
+        className="mr-1 grid size-7 shrink-0 place-items-center rounded-md text-titanium opacity-0 transition hover:bg-graphite/80 hover:text-alabaster group-hover:opacity-100 focus:opacity-100"
       >
         <I.MoreIcon size={17} />
       </button>
       {open && (
-        <div className="rise absolute right-1 top-9 z-40 w-52 rounded-xl border border-white/10 bg-slate p-1.5 shadow-2xl">
+        <div className="rise absolute right-1 top-9 z-40 w-52 rounded-xl border border-graphite/80 bg-slate p-1.5 shadow-2xl">
           {showProjects ? (
             <>
               <button
@@ -421,7 +438,7 @@ function ThreadMenu({
               >
                 <I.LinkIcon size={15} /> Share chat
               </button>
-              <div className="my-1 border-t border-white/8" />
+              <div className="my-1 border-t border-graphite/70" />
               <button
                 type="button"
                 onClick={() => {
@@ -692,7 +709,7 @@ function Composer({
               className={`rounded-lg p-2 transition ${
                 attachOpen
                   ? 'bg-gold text-[#18181b]'
-                  : 'text-titanium hover:bg-white/5 hover:text-alabaster'
+                  : 'text-titanium hover:bg-graphite/50 hover:text-alabaster'
               }`}
             >
               <I.PaperclipIcon size={18} />
@@ -777,7 +794,7 @@ function Composer({
               className={`rounded-lg p-2 transition ${
                 listening
                   ? 'bg-gold text-[#18181b]'
-                  : 'text-titanium hover:bg-white/5 hover:text-alabaster'
+                  : 'text-titanium hover:bg-graphite/50 hover:text-alabaster'
               }`}
             >
               <I.MicIcon size={18} />
@@ -905,44 +922,64 @@ function ActivityPreview({
   )
 }
 
+function PdfCardItem({ pdf }: { pdf: PdfAttachment }) {
+  const [blobUrl, setBlobUrl] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!pdf.dataUrl) {
+      setBlobUrl(null)
+      return
+    }
+    const created = dataUrlToBlobUrl(pdf.dataUrl)
+    setBlobUrl(created)
+    return () => {
+      if (created) URL.revokeObjectURL(created)
+    }
+  }, [pdf.dataUrl])
+
+  const openHref = blobUrl ?? pdf.url
+  const downloadHref = blobUrl ?? (pdf.url.includes('/api/files/') ? `${pdf.url}?download=1` : pdf.url)
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-graphite/70 bg-slate px-4 py-3">
+      <div className="flex min-w-0 items-center gap-3">
+        <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-gold/20 text-alabaster">
+          <I.FileIcon size={18} />
+        </span>
+        <div className="min-w-0">
+          <p className="truncate text-sm font-bold text-alabaster">{pdf.title}</p>
+          <p className="truncate text-xs text-titanium">
+            {pdf.filename} · {pdf.pageCount} {pdf.pageCount === 1 ? 'page' : 'pages'}
+          </p>
+        </div>
+      </div>
+      <div className="flex items-center gap-2">
+        <a
+          href={openHref}
+          target="_blank"
+          rel="noreferrer"
+          className="rounded-lg border border-graphite/70 bg-void px-3 py-1.5 text-xs font-medium text-alabaster transition hover:bg-graphite"
+        >
+          Open PDF
+        </a>
+        <a
+          href={downloadHref}
+          download={pdf.filename}
+          className="rounded-lg bg-gold px-3 py-1.5 text-xs font-bold text-[#18181b] transition hover:brightness-105"
+        >
+          Download
+        </a>
+      </div>
+    </div>
+  )
+}
+
 function PdfCardsStrip({ pdfs }: { pdfs?: PdfAttachment[] }) {
   if (!pdfs || pdfs.length === 0) return null
   return (
     <div className="mb-3 space-y-2">
       {pdfs.map((pdf) => (
-        <div
-          key={pdf.url}
-          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-graphite/70 bg-slate px-4 py-3"
-        >
-          <div className="flex min-w-0 items-center gap-3">
-            <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-gold/20 text-alabaster">
-              <I.FileIcon size={18} />
-            </span>
-            <div className="min-w-0">
-              <p className="truncate text-sm font-bold text-alabaster">{pdf.title}</p>
-              <p className="truncate text-xs text-titanium">
-                {pdf.filename} · {pdf.pageCount} {pdf.pageCount === 1 ? 'page' : 'pages'}
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <a
-              href={pdf.url}
-              target="_blank"
-              rel="noreferrer"
-              className="rounded-lg border border-graphite/70 bg-void px-3 py-1.5 text-xs font-medium text-alabaster transition hover:bg-graphite"
-            >
-              Open PDF
-            </a>
-            <a
-              href={pdf.url.includes('/api/files/') ? `${pdf.url}?download=1` : pdf.url}
-              download={pdf.filename}
-              className="rounded-lg bg-gold px-3 py-1.5 text-xs font-bold text-[#18181b] transition hover:brightness-105"
-            >
-              Download
-            </a>
-          </div>
-        </div>
+        <PdfCardItem key={pdf.url} pdf={pdf} />
       ))}
     </div>
   )
@@ -1019,9 +1056,9 @@ function UserBubble({
       onTouchMove={clearHold}
       onTouchEnd={clearHold}
     >
-      <div className="max-w-[85%] rounded-2xl bg-slate px-4 py-3 text-[15px] leading-6 text-alabaster ring-1 ring-white/8">
+      <div className="max-w-[85%] rounded-2xl bg-slate px-4 py-3 text-[15px] leading-6 text-alabaster ring-1 ring-graphite/80">
         {message.imageDataUrl ? (
-          <div className="relative mb-3 size-24 overflow-hidden rounded-xl border border-white/10 bg-graphite">
+          <div className="relative mb-3 size-24 overflow-hidden rounded-xl border border-graphite/80 bg-graphite">
             <Image
               src={message.imageDataUrl}
               alt={
@@ -1095,7 +1132,7 @@ function UserBubble({
                 setMenuOpen(false)
               }, 1200)
             }}
-            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-titanium hover:bg-white/5 hover:text-alabaster"
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-titanium hover:bg-graphite/50 hover:text-alabaster"
           >
             {copied ? <I.CheckIcon size={12} className="text-gold" /> : <I.CopyIcon size={12} />}
             <span>{copied ? 'Copied' : 'Copy'}</span>
@@ -1108,7 +1145,7 @@ function UserBubble({
               setEditing(true)
               setMenuOpen(false)
             }}
-            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-titanium hover:bg-white/5 hover:text-alabaster disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-titanium hover:bg-graphite/50 hover:text-alabaster disabled:opacity-40"
           >
             <I.EditIcon size={12} />
             <span>Edit</span>
@@ -1128,7 +1165,7 @@ function Actions({ text, onRegenerate }: { text: string; onRegenerate?: () => vo
   const [speaking, setSpeaking] = useState(false)
   const [vote, setVote] = useState<'up' | 'down' | null>(null)
   const buttonClass =
-    'rounded-lg p-1.5 text-titanium transition hover:bg-white/5 hover:text-alabaster'
+    'rounded-lg p-1.5 text-titanium transition hover:bg-graphite/50 hover:text-alabaster'
 
   const toggleSpeak = () => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return
@@ -1235,7 +1272,7 @@ function Modal({
         aria-label="Close dialog"
       />
       <div
-        className={`rise relative w-full rounded-2xl border border-white/10 bg-slate p-5 shadow-2xl ${
+        className={`rise relative w-full rounded-2xl border border-graphite/80 bg-slate p-5 shadow-2xl ${
           large ? 'max-w-5xl' : wide ? 'max-w-2xl' : 'max-w-md'
         }`}
       >
@@ -1244,7 +1281,7 @@ function Modal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-titanium hover:bg-white/5 hover:text-alabaster"
+            className="rounded-lg p-1.5 text-titanium hover:bg-graphite/50 hover:text-alabaster"
           >
             <I.CloseIcon size={18} />
           </button>
@@ -1278,7 +1315,8 @@ export function ChatApp() {
   const [targetThread, setTargetThread] = useState<string | null>(null)
   const [renameValue, setRenameValue] = useState('')
   const [shareUrl, setShareUrl] = useState('')
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark')
+  const [theme, setTheme] = useState<'dark' | 'light'>('light')
+  const [themeExplicit, setThemeExplicit] = useState(false)
   const [profileName, setProfileName] = useState('Julius user')
   const [nameReady, setNameReady] = useState(false)
   const [nameDraft, setNameDraft] = useState('')
@@ -1299,6 +1337,7 @@ export function ChatApp() {
         profileName?: string
         onboarded?: boolean
         theme?: 'dark' | 'light'
+        themeExplicit?: boolean
         thinkingEffort?: ThinkingEffort
         model?: string
       }
@@ -1306,7 +1345,10 @@ export function ChatApp() {
         setProfileName(preferences.profileName.trim())
         setNameReady(true)
       }
-      if (preferences.theme === 'dark' || preferences.theme === 'light') setTheme(preferences.theme)
+      if (preferences.themeExplicit && (preferences.theme === 'dark' || preferences.theme === 'light')) {
+        setTheme(preferences.theme)
+        setThemeExplicit(true)
+      }
       if (
         preferences.thinkingEffort === 'off' ||
         preferences.thinkingEffort === 'medium' ||
@@ -1376,11 +1418,12 @@ export function ChatApp() {
         profileName,
         onboarded: nameReady,
         theme,
+        themeExplicit,
         thinkingEffort,
         model,
       }),
     )
-  }, [profileName, nameReady, theme, thinkingEffort, model, hydrated])
+  }, [profileName, nameReady, theme, themeExplicit, thinkingEffort, model, hydrated])
 
   const handleScroll = () => {
     const el = scrollArea.current
@@ -1425,6 +1468,15 @@ export function ChatApp() {
     let thinkingText = ''
     let searches: SearchAction[] = []
     let pdfs: PdfAttachment[] = []
+    const assetOverrides = new Map<string, string>()
+
+    const rewriteAssetLinks = (input: string) => {
+      let out = input
+      for (const [remotePath, localBlob] of assetOverrides.entries()) {
+        if (out.includes(remotePath)) out = out.split(remotePath).join(localBlob)
+      }
+      return out
+    }
     const memoryContext = threads
       .filter((thread) => thread.id !== threadId && thread.messages.length > 0)
       .slice(0, 8)
@@ -1468,7 +1520,7 @@ export function ChatApp() {
           ...baseMessages,
           {
             ...assistant,
-            text: answer,
+            text: rewriteAssetLinks(answer),
           },
         ])
       }
@@ -1486,6 +1538,7 @@ export function ChatApp() {
           filename?: string
           title?: string
           pageCount?: number
+          dataUrl?: string
           error?: string
         }
         try {
@@ -1495,6 +1548,9 @@ export function ChatApp() {
         }
         if (event.type === 'ping') {
           return
+        } else if (event.type === 'file_asset' && event.url && event.dataUrl) {
+          const blob = dataUrlToBlobUrl(event.dataUrl)
+          if (blob) assetOverrides.set(event.url, blob)
         } else if (event.type === 'thinking' && event.text) {
           const clean = event.text.replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, '')
           if (clean) {
@@ -1508,17 +1564,22 @@ export function ChatApp() {
           ]
           setLiveSearches(searches)
         } else if (event.type === 'tool_result' && event.query) {
+          const mappedResults = (event.results ?? []).map((r) => ({
+            ...r,
+            url: assetOverrides.get(r.url) ?? r.url,
+            imageUrl: r.imageUrl ? (assetOverrides.get(r.imageUrl) ?? r.imageUrl) : undefined,
+          }))
           const idx = searches.findIndex(
             (item) => item.query === event.query && item.status === 'searching',
           )
           if (idx >= 0) {
             searches = searches.map((item, i) =>
-              i === idx ? { ...item, status: 'done', results: event.results ?? [] } : item,
+              i === idx ? { ...item, status: 'done', results: mappedResults } : item,
             )
           } else {
             searches = [
               ...searches,
-              { query: event.query, tool: event.tool, status: 'done', results: event.results ?? [] },
+              { query: event.query, tool: event.tool, status: 'done', results: mappedResults },
             ]
           }
           setLiveSearches(searches)
@@ -1530,6 +1591,10 @@ export function ChatApp() {
               filename: event.filename,
               title: event.title || event.filename,
               pageCount: event.pageCount ?? 1,
+              dataUrl:
+                typeof event.dataUrl === 'string' && event.dataUrl.length <= 1_400_000
+                  ? event.dataUrl
+                  : undefined,
             },
           ]
           setLivePdfs(pdfs)
@@ -1557,7 +1622,7 @@ export function ChatApp() {
         ...baseMessages,
         {
           ...assistant,
-          text: answer,
+          text: rewriteAssetLinks(answer),
           activity: hasActivity
             ? {
                 thinkingText: thinkingText.trim() || undefined,
@@ -1824,7 +1889,7 @@ export function ChatApp() {
             <JuliusBrand large />
           </div>
           <form
-            className="w-full rounded-2xl border border-white/10 bg-slate p-6 shadow-2xl"
+            className="w-full rounded-2xl border border-graphite/80 bg-slate p-6 shadow-2xl"
             onSubmit={(event) => {
               event.preventDefault()
               submitName()
@@ -1840,7 +1905,7 @@ export function ChatApp() {
               maxLength={48}
               onChange={(event) => setNameDraft(event.target.value)}
               placeholder="Your name"
-              className="mt-4 w-full rounded-xl border border-white/10 bg-obsidian px-3.5 py-2.5 text-center text-sm text-alabaster caret-gold outline-none transition placeholder:text-titanium focus:border-gold"
+              className="mt-4 w-full rounded-xl border border-graphite/80 bg-obsidian px-3.5 py-2.5 text-center text-sm text-alabaster caret-gold outline-none transition placeholder:text-titanium focus:border-gold"
             />
             <button
               type="submit"
@@ -1865,7 +1930,7 @@ export function ChatApp() {
         />
       )}
       <aside
-        className={`h-full shrink-0 overflow-hidden border-r border-white/6 bg-obsidian transition-[width] duration-300 max-lg:absolute max-lg:z-30 ${
+        className={`h-full shrink-0 overflow-hidden border-r border-graphite/60 bg-obsidian transition-[width] duration-300 max-lg:absolute max-lg:z-30 ${
           collapsed ? 'pointer-events-none w-0 border-r-0' : 'pointer-events-auto w-[260px]'
         }`}
       >
@@ -1876,7 +1941,7 @@ export function ChatApp() {
               type="button"
               onClick={() => setCollapsed(true)}
               aria-label="Collapse sidebar"
-              className="absolute right-1 rounded-lg p-1.5 text-titanium hover:bg-white/5 hover:text-alabaster"
+              className="absolute right-1 rounded-lg p-1.5 text-titanium hover:bg-graphite/50 hover:text-alabaster"
             >
               <I.SidebarIcon size={18} />
             </button>
@@ -1931,7 +1996,7 @@ export function ChatApp() {
               setSettingsSection('profile')
               setModal('settings')
             }}
-            className="flex w-full items-center gap-2.5 border-t border-white/8 px-2 pt-3 text-left transition hover:opacity-90"
+            className="flex w-full items-center gap-2.5 border-t border-graphite/70 px-2 pt-3 text-left transition hover:opacity-90"
           >
             <span className="grid size-8 shrink-0 place-items-center rounded-full bg-gold text-xs font-bold text-[#18181b]">
               {profileName
@@ -1957,7 +2022,7 @@ export function ChatApp() {
                 type="button"
                 onClick={() => setCollapsed(false)}
                 aria-label="Expand sidebar"
-                className="rounded-lg p-1.5 text-titanium hover:bg-white/5 hover:text-alabaster"
+                className="rounded-lg p-1.5 text-titanium hover:bg-graphite/50 hover:text-alabaster"
               >
                 <I.SidebarIcon size={18} />
               </button>
@@ -1973,7 +2038,7 @@ export function ChatApp() {
             <button
               type="button"
               onClick={() => openShare()}
-              className="flex items-center gap-2 rounded-full border border-white/10 bg-white/4 px-4 py-1.5 text-[13px] text-alabaster transition hover:bg-graphite"
+              className="flex items-center gap-2 rounded-full border border-graphite/80 bg-slate/80 px-4 py-1.5 text-[13px] text-alabaster transition hover:bg-graphite"
             >
               <I.ShareIcon size={14} /> Share
             </button>
@@ -2096,7 +2161,7 @@ export function ChatApp() {
       {modal === 'projects' && (
         <Modal large title="Projects" onClose={() => setModal(null)}>
           <div className="mt-5 grid h-[min(70vh,620px)] min-h-[480px] gap-5 sm:grid-cols-[220px_1fr]">
-            <aside className="flex flex-col border-white/8 sm:border-r sm:pr-4">
+            <aside className="flex flex-col border-graphite/70 sm:border-r sm:pr-4">
               <nav className="space-y-1" aria-label="Project tabs">
                 <button
                   type="button"
@@ -2104,7 +2169,7 @@ export function ChatApp() {
                   className={`flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm transition ${
                     selectedProject === null
                       ? 'bg-graphite font-bold text-alabaster'
-                      : 'text-titanium hover:bg-white/5 hover:text-alabaster'
+                      : 'text-titanium hover:bg-graphite/50 hover:text-alabaster'
                   }`}
                 >
                   <I.LayersIcon size={16} /> All projects
@@ -2117,7 +2182,7 @@ export function ChatApp() {
                     className={`flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm transition ${
                       selectedProject === project.id
                         ? 'bg-graphite font-bold text-alabaster'
-                        : 'text-titanium hover:bg-white/5 hover:text-alabaster'
+                        : 'text-titanium hover:bg-graphite/50 hover:text-alabaster'
                     }`}
                   >
                     <I.FolderIcon size={16} />
@@ -2146,7 +2211,7 @@ export function ChatApp() {
                     maxLength={48}
                     onChange={(event) => setNewProjectName(event.target.value)}
                     placeholder="Research sprint"
-                    className="w-full rounded-lg border border-white/10 bg-obsidian px-3 py-2 text-sm text-alabaster outline-none focus:border-gold/60"
+                    className="w-full rounded-lg border border-graphite/80 bg-obsidian px-3 py-2 text-sm text-alabaster outline-none focus:border-gold/60"
                   />
                   <div className="flex gap-2">
                     <button
@@ -2162,7 +2227,7 @@ export function ChatApp() {
                         setShowNewProject(false)
                         setNewProjectName('')
                       }}
-                      className="rounded-lg border border-white/10 px-3 py-2 text-xs text-titanium hover:text-alabaster"
+                      className="rounded-lg border border-graphite/80 px-3 py-2 text-xs text-titanium hover:text-alabaster"
                     >
                       Cancel
                     </button>
@@ -2172,7 +2237,7 @@ export function ChatApp() {
                 <button
                   type="button"
                   onClick={() => setShowNewProject(true)}
-                  className="mt-auto flex items-center justify-center gap-2 rounded-lg border border-white/10 px-3 py-2 text-sm font-bold text-alabaster transition hover:border-gold/40 hover:bg-white/5"
+                  className="mt-auto flex items-center justify-center gap-2 rounded-lg border border-graphite/80 px-3 py-2 text-sm font-bold text-alabaster transition hover:border-gold/40 hover:bg-graphite/50"
                 >
                   <I.PlusIcon size={15} /> New project
                 </button>
@@ -2198,7 +2263,7 @@ export function ChatApp() {
                             type="button"
                             key={project.id}
                             onClick={() => setSelectedProject(project.id)}
-                            className="rounded-xl border border-white/8 bg-obsidian p-5 text-center transition hover:border-gold/35 hover:bg-white/3"
+                            className="rounded-xl border border-graphite/70 bg-obsidian p-5 text-center transition hover:border-gold/35 hover:bg-graphite/30"
                           >
                             <span className="mx-auto grid size-10 place-items-center rounded-lg bg-gold/12 text-gold">
                               <I.FolderIcon size={18} />
@@ -2214,7 +2279,7 @@ export function ChatApp() {
                       })}
                     </div>
                   ) : (
-                    <div className="mt-8 rounded-xl border border-dashed border-white/12 bg-obsidian px-5 py-16 text-center">
+                    <div className="mt-8 rounded-xl border border-dashed border-graphite bg-obsidian px-5 py-16 text-center">
                       <I.FolderPlusIcon size={26} className="mx-auto text-gold" />
                       <p className="mt-3 text-sm font-bold text-alabaster">No projects yet</p>
                       <p className="mt-1 text-xs text-titanium">
@@ -2262,7 +2327,7 @@ export function ChatApp() {
                             return (
                               <div
                                 key={thread.id}
-                                className="rounded-xl border border-white/8 bg-obsidian p-4"
+                                className="rounded-xl border border-graphite/70 bg-obsidian p-4"
                               >
                                 <div className="flex items-start gap-3">
                                   <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-gold/10 text-gold">
@@ -2306,12 +2371,12 @@ export function ChatApp() {
                                     type="button"
                                     onClick={() => assignThread(thread.id, undefined)}
                                     aria-label={`Remove ${thread.title} from project`}
-                                    className="rounded-lg p-2 text-titanium hover:bg-white/5 hover:text-alabaster"
+                                    className="rounded-lg p-2 text-titanium hover:bg-graphite/50 hover:text-alabaster"
                                   >
                                     <I.CloseIcon size={15} />
                                   </button>
                                 </div>
-                                <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/6 pt-3">
+                                <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-graphite/60 pt-3">
                                   <span className="text-[11px] text-titanium">
                                     {thread.messages.length}{' '}
                                     {thread.messages.length === 1 ? 'message' : 'messages'}
@@ -2319,7 +2384,7 @@ export function ChatApp() {
                                   {sourceMessages.map((message) => (
                                     <span
                                       key={message.id}
-                                      className="flex max-w-48 items-center gap-1.5 rounded-md bg-white/5 px-2 py-1 text-[11px] text-titanium"
+                                      className="flex max-w-48 items-center gap-1.5 rounded-md bg-graphite/50 px-2 py-1 text-[11px] text-titanium"
                                     >
                                       <I.FileIcon size={12} className="shrink-0 text-gold" />
                                       <span className="truncate">{message.imageName}</span>
@@ -2331,7 +2396,7 @@ export function ChatApp() {
                           })}
                         </div>
                       ) : (
-                        <div className="mt-8 rounded-xl border border-dashed border-white/12 bg-obsidian px-5 py-10 text-center">
+                        <div className="mt-8 rounded-xl border border-dashed border-graphite bg-obsidian px-5 py-10 text-center">
                           <p className="text-sm font-bold text-alabaster">This project is empty</p>
                           <p className="mt-1 text-xs text-titanium">
                             Use a chat’s three-dot menu to add it here.
@@ -2348,7 +2413,7 @@ export function ChatApp() {
       )}
       {modal === 'share' && (
         <Modal title="Share chat" onClose={() => setModal(null)}>
-          <div className="mt-5 rounded-xl border border-white/8 bg-obsidian p-4">
+          <div className="mt-5 rounded-xl border border-graphite/70 bg-obsidian p-4">
             <span className="grid size-10 place-items-center rounded-xl bg-gold/12 text-gold">
               <I.LinkIcon size={19} />
             </span>
@@ -2367,7 +2432,7 @@ export function ChatApp() {
               readOnly
               value={shareUrl}
               onFocus={(event) => event.currentTarget.select()}
-              className="min-w-0 flex-1 rounded-lg border border-white/10 bg-obsidian px-3 py-2.5 font-mono text-xs text-alabaster outline-none focus:border-gold/60"
+              className="min-w-0 flex-1 rounded-lg border border-graphite/80 bg-obsidian px-3 py-2.5 font-mono text-xs text-alabaster outline-none focus:border-gold/60"
             />
             <button
               type="button"
@@ -2384,7 +2449,7 @@ export function ChatApp() {
           <button
             type="button"
             onClick={() => void share()}
-            className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg border border-white/10 py-2.5 text-sm font-bold text-alabaster transition hover:bg-white/5"
+            className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg border border-graphite/80 py-2.5 text-sm font-bold text-alabaster transition hover:bg-graphite/50"
           >
             <I.ShareIcon size={15} /> More share options
           </button>
@@ -2408,7 +2473,7 @@ export function ChatApp() {
               value={renameValue}
               maxLength={80}
               onChange={(event) => setRenameValue(event.target.value)}
-              className="mt-1.5 w-full rounded-lg border border-white/10 bg-obsidian px-3 py-2.5 text-sm text-alabaster outline-none focus:border-gold/60"
+              className="mt-1.5 w-full rounded-lg border border-graphite/80 bg-obsidian px-3 py-2.5 text-sm text-alabaster outline-none focus:border-gold/60"
             />
             <button
               type="submit"
@@ -2438,7 +2503,7 @@ export function ChatApp() {
                   className={`flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm transition ${
                     settingsSection === section
                       ? 'bg-graphite font-bold text-alabaster'
-                      : 'text-titanium hover:bg-white/5 hover:text-alabaster'
+                      : 'text-titanium hover:bg-graphite/50 hover:text-alabaster'
                   }`}
                 >
                   <Icon size={16} />
@@ -2446,7 +2511,7 @@ export function ChatApp() {
                 </button>
               ))}
             </nav>
-            <div className="min-h-[260px] border-white/8 sm:border-l sm:pl-5">
+            <div className="min-h-[260px] border-graphite/70 sm:border-l sm:pl-5">
               {settingsSection === 'profile' && (
                 <section>
                   <h3 className="font-bold text-alabaster">Your profile</h3>
@@ -2471,11 +2536,11 @@ export function ChatApp() {
                         value={profileName}
                         maxLength={48}
                         onChange={(event) => setProfileName(event.target.value)}
-                        className="mt-1.5 w-full rounded-lg border border-white/10 bg-obsidian px-3 py-2.5 text-sm text-alabaster outline-none transition focus:border-gold/60"
+                        className="mt-1.5 w-full rounded-lg border border-graphite/80 bg-obsidian px-3 py-2.5 text-sm text-alabaster outline-none transition focus:border-gold/60"
                       />
                     </div>
                   </div>
-                  <div className="mt-5 rounded-xl border border-white/8 bg-obsidian p-4">
+                  <div className="mt-5 rounded-xl border border-graphite/70 bg-obsidian p-4">
                     <div className="flex items-center justify-between gap-4">
                       <div>
                         <p className="text-sm font-bold text-alabaster">Julius Pro</p>
@@ -2499,11 +2564,14 @@ export function ChatApp() {
                       <button
                         key={option}
                         type="button"
-                        onClick={() => setTheme(option)}
+                        onClick={() => {
+                          setTheme(option)
+                          setThemeExplicit(true)
+                        }}
                         className={`rounded-xl border p-4 text-left transition ${
                           theme === option
                             ? 'border-gold bg-gold/10'
-                            : 'border-white/10 bg-obsidian hover:border-gold/40'
+                            : 'border-graphite/80 bg-obsidian hover:border-gold/40'
                         }`}
                       >
                         <span className="flex items-center gap-2 font-bold capitalize text-alabaster">
@@ -2524,7 +2592,7 @@ export function ChatApp() {
                   <p className="mt-1 text-sm text-titanium">
                     Conversations are stored only in this browser on this device.
                   </p>
-                  <div className="mt-5 flex items-center justify-between gap-4 rounded-xl border border-white/8 bg-obsidian p-4">
+                  <div className="mt-5 flex items-center justify-between gap-4 rounded-xl border border-graphite/70 bg-obsidian p-4">
                     <div>
                       <p className="text-sm font-bold text-alabaster">Clear conversation history</p>
                       <p className="mt-0.5 text-xs text-titanium">

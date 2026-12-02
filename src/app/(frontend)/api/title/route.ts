@@ -8,6 +8,9 @@ export async function OPTIONS() {
   return corsPreflight()
 }
 
+export const maxDuration = 30
+export const dynamic = 'force-dynamic'
+
 export async function POST(request: Request) {
   const apiKey = process.env.NVIDIA_API_KEY
   if (!apiKey) return Response.json({ title: '' }, { headers: CORS_HEADERS })

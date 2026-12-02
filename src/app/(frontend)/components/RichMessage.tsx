@@ -733,7 +733,9 @@ function MarkdownSegment({ text }: { text: string }) {
       continue
     }
 
-    const imgMatch = trimmed.match(/^!\[([^\]]*)\]\(\s*((?:https?:\/\/|\/api\/files\/)[^)\s]+)\s*\)$/)
+    const imgMatch = trimmed.match(
+      /^!\[([^\]]*)\]\(\s*((?:https?:\/\/|\/api\/files\/|blob:|data:image\/)[^)\s]+)\s*\)$/,
+    )
     if (imgMatch) {
       elements.push(<ImageCard key={key++} alt={imgMatch[1]} src={imgMatch[2]} />)
       i++

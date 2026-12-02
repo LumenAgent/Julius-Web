@@ -47,6 +47,9 @@ const nextConfig: NextConfig = {
     root: path.resolve(dirname),
   },
   output: 'standalone',
+  outputFileTracingIncludes: {
+    '/api/chat': ['./src/lib/skills/**'],
+  },
   images: {
     loader: 'custom',
     loaderFile: './figma-image-loader.ts',
