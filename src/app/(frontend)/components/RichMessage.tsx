@@ -422,27 +422,7 @@ function MermaidBlock({ code }: { code: string }) {
     <div className="my-3 overflow-hidden rounded-2xl border border-graphite/70 bg-slate">
       <div className="flex items-center justify-between border-b border-graphite/60 px-4 py-2.5">
         <span className="text-xs font-bold text-alabaster">Diagram</span>
-        <div className="flex items-center gap-2">
-          {svg && !error && (
-            <button
-              type="button"
-              onClick={() => {
-                const blob = new Blob([svg], { type: 'image/svg+xml' })
-                const url = URL.createObjectURL(blob)
-                const a = document.createElement('a')
-                a.href = url
-                a.download = 'julius-diagram.svg'
-                document.body.appendChild(a)
-                a.click()
-                document.body.removeChild(a)
-                setTimeout(() => URL.revokeObjectURL(url), 1000)
-              }}
-              className="rounded-lg border border-graphite/60 bg-slate px-2.5 py-1 text-[11px] font-medium text-alabaster transition hover:bg-void"
-            >
-              SVG
-            </button>
-          )}
-          <div className="flex items-center gap-1 rounded-lg border border-graphite/60 p-0.5 text-[11px]">
+        <div className="flex items-center gap-1 rounded-lg border border-graphite/60 p-0.5 text-[11px]">
           <button
             type="button"
             onClick={() => setTab('diagram')}
@@ -465,7 +445,6 @@ function MermaidBlock({ code }: { code: string }) {
           >
             Code
           </button>
-        </div>
         </div>
       </div>
       {tab === 'diagram' && !error && svg ? (

@@ -6,7 +6,6 @@
   "scripts": {
     "dev": "NODE_OPTIONS=--no-deprecation next dev --port ${PORT:-3000} --hostname 0.0.0.0",
     "build": "node scripts/build.mjs",
-    "build:pages": "node scripts/build-pages.mjs",
     "start": "NODE_OPTIONS=--no-deprecation next start",
     "typecheck": "tsc --noEmit",
     "format": "oxfmt",

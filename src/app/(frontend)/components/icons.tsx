@@ -208,27 +208,3 @@ export const ImageIcon = base(
   </>,
 )
 export const FlashIcon = base(<path d="M13 2 4 14h7l-1 8 9-12h-7z" />)
-export const SearchIcon = base(
-  <>
-    <circle cx="11" cy="11" r="7" />
-    <path d="m20 20-3.5-3.5" />
-  </>,
-)
-export const GlobeIcon = base(
-  <>
-    <circle cx="12" cy="12" r="9" />
-    <path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
-  </>,
-)
-export const KeyIcon = base(
-  <>
-    <circle cx="7.5" cy="15.5" r="4.5" />
-    <path d="m21 2-9.6 9.6M15.5 7.5 19 11" />
-  </>,
-)
-export const UploadIcon = base(
-  <>
-    <path d="M12 15V3M7 8l5-5 5 5" />
-    <path d="M5 21h14" />
-  </>,
-)

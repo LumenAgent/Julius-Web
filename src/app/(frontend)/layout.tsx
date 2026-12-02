@@ -6,11 +6,10 @@ import { makeSiteSettings, sanitizeHtmlAttribute } from '@/lib/make-site-setting
 import 'katex/dist/katex.min.css'
 import './styles.css'
 
-const basePath = process.env.NEXT_PUBLIC_BASE_PATH || ''
 const defaultTitle = 'Julius — AI workspace'
 const title = makeSiteSettings.title ?? defaultTitle
 const description = makeSiteSettings.description ?? 'A focused, live conversational AI workspace.'
-const favicon = makeSiteSettings.icons?.icon ?? `${basePath}/favicon.svg`
+const favicon = makeSiteSettings.icons?.icon ?? '/favicon.svg'
 const socialImage = makeSiteSettings.openGraph?.image
 const googleAnalyticsId = sanitizeHtmlAttribute(makeSiteSettings.analytics?.googleAnalyticsId)
 

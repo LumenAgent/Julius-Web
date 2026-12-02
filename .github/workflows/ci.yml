@@ -31,9 +31,3 @@ jobs:
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
         run: pnpm run build
-
-      - name: Build static GitHub Pages bundle
-        env:
-          GITHUB_PAGES: '1'
-          NEXT_PUBLIC_BASE_PATH: /Julius-Web
-        run: pnpm run build:pages
