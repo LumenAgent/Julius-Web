@@ -1,0 +1,1087 @@
+import 'server-only'
+import fs from 'fs/promises'
+import path from 'path'
+import { CORS_HEADERS, corsPreflight } from '@/lib/cors'
+import {
+  createPdfFile,
+  saveDiagramPng,
+  saveGeneratedImage,
+  type PdfSection,
+} from '@/lib/generated-files'
+
+export async function OPTIONS() {
+  return corsPreflight()
+}
+
+const NVIDIA_URL = 'https://integrate.api.nvidia.com/v1/chat/completions'
+const NVIDIA_IMAGE_MODELS = [
+  'https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-schnell',
+  'https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-dev',
+] as const
+
+const ALLOWED_MODELS = {
+  'nemotron-3.5-lightning': 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  'mistral-large-4': 'mistralai/mistral-large-4-1t-a52b',
+  'nemotron-3.5-super-vl': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'kimi-k3.1-pro': 'moonshotai/kimi-k3.1-pro',
+  'nemotron-3-nano-omni': 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+} as const
+
+const MAX_MESSAGES = 24
+const MAX_TOTAL_TEXT = 40_000
+const MAX_IMAGE_DATA_LENGTH = 11_000_000
+const MAX_TOOL_ROUNDS = 3
+
+type IncomingMessage = {
+  role: 'user' | 'assistant'
+  text: string
+  imageDataUrl?: string
+}
+
+type SearchResult = {
+  title: string
+  url: string
+  snippet: string
+  source: string
+  imageUrl?: string
+}
+
+type ToolCallAccumulator = {
+  id: string
+  name: string
+  arguments: string
+}
+
+const imagePattern = /^data:image\/(png|jpe?g|webp);base64,[a-zA-Z0-9+/=]+$/
+
+const WEB_SEARCH_TOOL = {
+  type: 'function',
+  function: {
+    name: 'web_search',
+    description:
+      'Search the web for up-to-date facts, current officeholders, recent news, events, or real photos/images of subjects.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'A concise, specific search query.',
+        },
+      },
+      required: ['query'],
+    },
+  },
+}
+
+const GENERATE_IMAGE_TOOL = {
+  type: 'function',
+  function: {
+    name: 'generate_image',
+    description:
+      'Generate an artistic illustration, photo-realistic scene, or concept artwork using FLUX. NEVER use this for diagrams, flowcharts, UML, architecture, or text-heavy charts—use `create_diagram` for those.',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: {
+          type: 'string',
+          description: 'Detailed visual description of the artistic image to generate.',
+        },
+      },
+      required: ['prompt'],
+    },
+  },
+}
+
+const CREATE_DIAGRAM_TOOL = {
+  type: 'function',
+  function: {
+    name: 'create_diagram',
+    description:
+      'Create a crisp, legible flowchart, UML diagram, sequence diagram, or architecture diagram rendered as a downloadable PNG image from Mermaid syntax.',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: 'Clear diagram title.',
+        },
+        mermaid: {
+          type: 'string',
+          description: 'Valid Mermaid flowchart/diagram syntax (e.g. flowchart TD\\n  A[Start] --> B[End]).',
+        },
+      },
+      required: ['title', 'mermaid'],
+    },
+  },
+}
+
+const CREATE_PDF_TOOL = {
+  type: 'function',
+  function: {
+    name: 'create_pdf',
+    description:
+      'Create a real downloadable and viewable PDF document with a title, optional subtitle, and structured sections.',
+    parameters: {
+      type: 'object',
+      properties: {
+        filename: {
+          type: 'string',
+          description: 'Short kebab-case filename without extension, e.g. "market-report".',
+        },
+        title: {
+          type: 'string',
+          description: 'Main document title.',
+        },
+        subtitle: {
+          type: 'string',
+          description: 'Optional subtitle or author/date line.',
+        },
+        sections: {
+          type: 'array',
+          description: 'Ordered sections of the PDF.',
+          items: {
+            type: 'object',
+            properties: {
+              heading: { type: 'string' },
+              body: { type: 'string' },
+            },
+            required: ['body'],
+          },
+        },
+      },
+      required: ['title', 'sections'],
+    },
+  },
+}
+
+function parsePdfToolArgs(raw: string): {
+  filename?: string
+  title?: string
+  subtitle?: string
+  sections: PdfSection[]
+} {
+  const tryParse = (str: string) => {
+    const obj = JSON.parse(str) as {
+      filename?: string
+      title?: string
+      subtitle?: string
+      sections?: PdfSection[]
+    }
+    return {
+      filename: obj.filename,
+      title: obj.title,
+      subtitle: obj.subtitle,
+      sections: Array.isArray(obj.sections) ? obj.sections : [],
+    }
+  }
+
+  try {
+    return tryParse(raw || '{}')
+  } catch {
+    // Repair unescaped LaTeX backslashes inside JSON strings (e.g. \frac, \sqrt, \alpha)
+    try {
+      const repaired = raw.replace(/\\(?!["\\/bfnrtu])/g, '\\\\')
+      return tryParse(repaired)
+    } catch {
+      // Extract fields from truncated/malformed JSON
+      const titleMatch = raw.match(/"title"\s*:\s*"((?:\\.|[^"\\])*)"/)
+      const subMatch = raw.match(/"subtitle"\s*:\s*"((?:\\.|[^"\\])*)"/)
+      const fileMatch = raw.match(/"filename"\s*:\s*"((?:\\.|[^"\\])*)"/)
+      const sections: PdfSection[] = []
+      const secRegex =
+        /\{\s*"heading"\s*:\s*"((?:\\.|[^"\\])*)"\s*,\s*"body"\s*:\s*"((?:\\.|[^"\\])*)"\s*\}/g
+      for (const m of raw.matchAll(secRegex)) {
+        sections.push({
+          heading: m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"'),
+          body: m[2].replace(/\\n/g, '\n').replace(/\\"/g, '"'),
+        })
+      }
+      return {
+        filename: fileMatch?.[1],
+        title: titleMatch?.[1],
+        subtitle: subMatch?.[1],
+        sections,
+      }
+    }
+  }
+}
+
+function invalid(message: string, status = 400) {
+  return Response.json({ error: message }, { status, headers: CORS_HEADERS })
+}
+
+function selectModelForComplexity(
+  requestedKey: keyof typeof ALLOWED_MODELS,
+  messages: IncomingMessage[],
+): string {
+  const hasImage = messages.some((m) => Boolean(m.imageDataUrl))
+  const lastText = (messages[messages.length - 1]?.text ?? '').toLowerCase()
+
+  // Ensure vision tasks always use the fast 120B vision-language model unless Mistral Large 4 was explicitly chosen
+  if (hasImage) {
+    if (requestedKey === 'mistral-large-4') return ALLOWED_MODELS['mistral-large-4']
+    return ALLOWED_MODELS['nemotron-3.5-super-vl']
+  }
+
+  // Respect explicit user choice when they switched away from the default Lightning model
+  if (requestedKey !== 'nemotron-3.5-lightning') {
+    return ALLOWED_MODELS[requestedKey]
+  }
+
+  // Fast complexity-based routing using verified low-latency NVIDIA models
+  const needsDeepOrToolModel =
+    /\b(pdf|generate image|create image|draw|diagram|chart|plot|latest|current|news|who is|election|proof|theorem|derive|architecture|deep research|comprehensive|compare|algorithm)\b/.test(
+      lastText,
+    ) || lastText.length > 260
+
+  if (needsDeepOrToolModel) {
+    return ALLOWED_MODELS['nemotron-3.5-super-vl']
+  }
+  return ALLOWED_MODELS['nemotron-3.5-lightning']
+}
+
+function stripEmojis(text: string): string {
+  return text.replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, '')
+}
+
+async function generateImageAsset(prompt: string, apiKey: string): Promise<string> {
+  // 1. Fast, free, no-watermark official Black Forest Labs FLUX.1-schnell Space
+  try {
+    const startRes = await fetch(
+      'https://black-forest-labs-flux-1-schnell.hf.space/gradio_api/call/infer',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: [prompt, 0, true, 1024, 768, 4] }),
+        signal: AbortSignal.timeout(15_000),
+      },
+    )
+    if (startRes.ok) {
+      const { event_id } = (await startRes.json()) as { event_id?: string }
+      if (event_id) {
+        const sseRes = await fetch(
+          `https://black-forest-labs-flux-1-schnell.hf.space/gradio_api/call/infer/${event_id}`,
+          { signal: AbortSignal.timeout(35_000) },
+        )
+        if (sseRes.ok) {
+          const sseText = await sseRes.text()
+          const match = sseText.match(/data:\s*(\[[\s\S]*?\])\s*(?:\n|$)/)
+          if (match) {
+            const parsed = JSON.parse(match[1]) as Array<{ url?: string }>
+            const fileUrl = parsed?.[0]?.url
+            if (fileUrl) {
+              const imgRes = await fetch(fileUrl, { signal: AbortSignal.timeout(15_000) })
+              if (imgRes.ok) {
+                const buf = Buffer.from(await imgRes.arrayBuffer())
+                const ext = fileUrl.toLowerCase().endsWith('.png') ? 'png' : 'webp'
+                const storedName = await saveGeneratedImage(buf, ext)
+                return `/api/files/${storedName}`
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Fall through to NVIDIA NIM endpoint
+  }
+
+  // 2. Fallback: NVIDIA NIM FLUX.1-schnell / FLUX.1-dev (no forbidden `seed` param)
+  for (const endpoint of NVIDIA_IMAGE_MODELS) {
+    try {
+      const isSchnell = endpoint.includes('schnell')
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          prompt,
+          width: 1024,
+          height: 768,
+          steps: isSchnell ? 4 : 25,
+          ...(isSchnell ? {} : { cfg_scale: 3.5 }),
+        }),
+        signal: AbortSignal.timeout(30_000),
+      })
+      if (!res.ok) continue
+      const data = (await res.json()) as {
+        artifacts?: Array<{ base64?: string }>
+        image?: string
+        data?: Array<{ b64_json?: string }>
+      }
+      const b64 = data.artifacts?.[0]?.base64 ?? data.image ?? data.data?.[0]?.b64_json
+      if (b64) {
+        const storedName = await saveGeneratedImage(b64, 'png')
+        return `/api/files/${storedName}`
+      }
+    } catch {
+      // Try next endpoint
+    }
+  }
+  throw new Error('Image generation timed out or failed.')
+}
+
+function decodeHtml(input: string): string {
+  return input
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+async function searchDuckDuckGoInstant(query: string): Promise<SearchResult[]> {
+  try {
+    const res = await fetch(
+      `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`,
+      { signal: AbortSignal.timeout(3500) },
+    )
+    if (!res.ok) return []
+    const data = (await res.json()) as {
+      Heading?: string
+      AbstractText?: string
+      AbstractURL?: string
+      Image?: string
+      RelatedTopics?: Array<{ Text?: string; FirstURL?: string; Icon?: { URL?: string } }>
+    }
+    const results: SearchResult[] = []
+    const mainImage =
+      data.Image && data.Image.startsWith('http')
+        ? data.Image
+        : data.Image && data.Image.startsWith('/')
+          ? `https://duckduckgo.com${data.Image}`
+          : undefined
+    if (data.AbstractText) {
+      results.push({
+        title: data.Heading || query,
+        url: data.AbstractURL || 'https://duckduckgo.com',
+        snippet: data.AbstractText,
+        source: 'DuckDuckGo',
+        imageUrl: mainImage,
+      })
+    }
+    for (const topic of (data.RelatedTopics ?? []).slice(0, 3)) {
+      if (topic.Text && topic.FirstURL) {
+        const iconUrl = topic.Icon?.URL
+        results.push({
+          title: topic.Text.split(' - ')[0]?.slice(0, 80) || 'Related',
+          url: topic.FirstURL,
+          snippet: topic.Text,
+          source: 'DuckDuckGo',
+          imageUrl:
+            iconUrl && iconUrl.startsWith('http')
+              ? iconUrl
+              : iconUrl && iconUrl.startsWith('/')
+                ? `https://duckduckgo.com${iconUrl}`
+                : undefined,
+        })
+      }
+    }
+    return results
+  } catch {
+    return []
+  }
+}
+
+async function searchWikipedia(query: string): Promise<SearchResult[]> {
+  try {
+    const res = await fetch(
+      `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(query)}&gsrlimit=4&prop=pageimages|extracts&piprop=thumbnail&pithumbsize=640&exintro=1&explaintext=1&exsentences=2&format=json`,
+      { signal: AbortSignal.timeout(3500) },
+    )
+    if (!res.ok) return []
+    const data = (await res.json()) as {
+      query?: {
+        pages?: Record<
+          string,
+          {
+            pageid: number
+            title: string
+            extract?: string
+            thumbnail?: { source?: string }
+          }
+        >
+      }
+    }
+    const pages = Object.values(data.query?.pages ?? {})
+    return pages.slice(0, 4).map((page) => {
+      const thumb = page.thumbnail?.source
+      const safeThumb =
+        thumb && !/\.(webm|ogg|svg)(\?|$)/i.test(thumb) && !thumb.includes('.webm.jpg')
+          ? thumb
+          : undefined
+      return {
+        title: page.title,
+        url: `https://en.wikipedia.org/?curid=${page.pageid}`,
+        snippet: page.extract ? decodeHtml(page.extract) : page.title,
+        source: 'Wikipedia',
+        imageUrl: safeThumb,
+      }
+    })
+  } catch {
+    return []
+  }
+}
+
+async function searchGoogleNews(query: string): Promise<SearchResult[]> {
+  try {
+    const res = await fetch(
+      `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-US&gl=US&ceid=US:en`,
+      { signal: AbortSignal.timeout(3500) },
+    )
+    if (!res.ok) return []
+    const xml = await res.text()
+    const items: SearchResult[] = []
+    const itemMatches = xml.matchAll(/<item>([\s\S]*?)<\/item>/g)
+    for (const match of itemMatches) {
+      if (items.length >= 5) break
+      const block = match[1]
+      const title = decodeHtml(block.match(/<title>([\s\S]*?)<\/title>/)?.[1] ?? '')
+      const link = decodeHtml(block.match(/<link>([\s\S]*?)<\/link>/)?.[1] ?? '')
+      const pubDate = decodeHtml(block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] ?? '')
+      const source = decodeHtml(block.match(/<source[^>]*>([\s\S]*?)<\/source>/)?.[1] ?? 'News')
+      if (title) {
+        items.push({
+          title,
+          url: link,
+          snippet: pubDate ? `${source} (${pubDate})` : source,
+          source: 'News',
+        })
+      }
+    }
+    return items
+  } catch {
+    return []
+  }
+}
+
+async function performWebSearch(query: string): Promise<SearchResult[]> {
+  const [ddg, wiki, news] = await Promise.all([
+    searchDuckDuckGoInstant(query),
+    searchWikipedia(query),
+    searchGoogleNews(query),
+  ])
+  return [...wiki, ...news, ...ddg].slice(0, 9)
+}
+
+export async function POST(request: Request) {
+  const apiKey = process.env.NVIDIA_API_KEY
+  if (!apiKey) return invalid('NVIDIA API is not configured.', 503)
+
+  let body: {
+    messages?: unknown
+    tone?: unknown
+    model?: unknown
+    reasoningEffort?: unknown
+    memoryContext?: unknown
+    customInstructions?: unknown
+  }
+  try {
+    body = await request.json()
+  } catch {
+    return invalid('Invalid JSON request.')
+  }
+
+  if (
+    !Array.isArray(body.messages) ||
+    body.messages.length < 1 ||
+    body.messages.length > MAX_MESSAGES
+  ) {
+    return invalid(`Send between 1 and ${MAX_MESSAGES} messages.`)
+  }
+
+  const messages: IncomingMessage[] = []
+  let totalText = 0
+  for (const value of body.messages) {
+    if (!value || typeof value !== 'object') return invalid('Invalid message.')
+    const candidate = value as Record<string, unknown>
+    if (candidate.role !== 'user' && candidate.role !== 'assistant')
+      return invalid('Invalid message role.')
+    if (typeof candidate.text !== 'string' || !candidate.text.trim())
+      return invalid('Messages cannot be empty.')
+    totalText += candidate.text.length
+    if (totalText > MAX_TOTAL_TEXT) return invalid('Conversation is too long. Start a new chat.')
+
+    let imageDataUrl: string | undefined
+    if (candidate.imageDataUrl !== undefined) {
+      if (
+        candidate.role !== 'user' ||
+        typeof candidate.imageDataUrl !== 'string' ||
+        candidate.imageDataUrl.length > MAX_IMAGE_DATA_LENGTH ||
+        !imagePattern.test(candidate.imageDataUrl)
+      ) {
+        return invalid('Image must be a PNG, JPEG, or WebP under 8 MB.')
+      }
+      imageDataUrl = candidate.imageDataUrl
+    }
+    messages.push({ role: candidate.role, text: candidate.text.trim(), imageDataUrl })
+  }
+
+  const allowedTones = ['Balanced', 'Concise', 'Explanatory', 'Formal']
+  const tone =
+    typeof body.tone === 'string' && allowedTones.includes(body.tone) ? body.tone : 'Balanced'
+  const modelKey = body.model === undefined ? 'nemotron-3.5-lightning' : body.model
+  if (typeof modelKey !== 'string' || !(modelKey in ALLOWED_MODELS)) {
+    return invalid('Choose an available model.')
+  }
+  const reasoningEffort =
+    body.reasoningEffort === 'medium' || body.reasoningEffort === 'high'
+      ? body.reasoningEffort
+      : 'off'
+  const memoryContext =
+    typeof body.memoryContext === 'string' && body.memoryContext.trim()
+      ? body.memoryContext.trim().slice(0, 4000)
+      : ''
+  const customInstructions =
+    typeof body.customInstructions === 'string' && body.customInstructions.trim()
+      ? body.customInstructions.trim().slice(0, 2000)
+      : ''
+
+  const selectedModel = selectModelForComplexity(
+    modelKey as keyof typeof ALLOWED_MODELS,
+    messages,
+  )
+
+  let mathPdfSkill = ''
+  const lastUserLower = (messages[messages.length - 1]?.text ?? '').toLowerCase()
+  if (/\b(pdf|document|report|notes|guide|summary)\b/.test(lastUserLower)) {
+    try {
+      mathPdfSkill = await fs.readFile(
+        path.join(process.cwd(), 'src/lib/skills/math-pdf.md'),
+        'utf8',
+      )
+    } catch {
+      mathPdfSkill = ''
+    }
+  }
+
+  const today = new Date().toISOString().slice(0, 10)
+  const conversation: Array<Record<string, unknown>> = [
+    {
+      role: 'system',
+      content:
+        `You are Julius, a rigorous, visual, and practical conversational AI assistant. Today's date is ${today}. Use a ${tone.toLowerCase()} tone.\n\n` +
+        'Available tools:\n' +
+        '- `web_search`: Always use this when asked about current events, officeholders, recent news, or live facts. Only embed an `imageUrl` (`![caption](imageUrl)`) when the user is asking about a visual subject, person, place, or photo—never insert unrelated thumbnails on abstract/math/code topics.\n' +
+        '- `generate_image`: Use this ONLY for artistic scenes, photos, or artwork—NEVER for diagrams, flowcharts, UML, or text charts.\n' +
+        '- `create_diagram`: ALWAYS use this when the user asks for a diagram, flowchart, UML, architecture, or process chart. It renders crisp, 100%-legible PNG diagrams with zero garbled text. Embed the returned URL using `![title](url)`.\n' +
+        '- `create_pdf`: Use this when the user asks to create, export, or generate a PDF document/report/story/notes. Write rich, complete, natural prose in structured `sections`—never put decorative Unicode bars (`━━━`), emojis, `"PAGE 1"` markers, or meta-comments inside the PDF text.\n\n' +
+        'Rich visual formats you can render directly in your response:\n' +
+        '1. **Charts / Matplotlib-style plots**: Output a ```chart fenced JSON block:\n' +
+        '   ```chart\n' +
+        '   {"type":"bar","title":"...","xLabel":"...","yLabel":"...","labels":["A","B"],"datasets":[{"label":"Series 1","data":[10,20]}]}\n' +
+        '   ```\n' +
+        '   Supported types: "bar", "line", "pie", "scatter". Always include a clear explanation below the chart.\n' +
+        '2. **Diagrams**: Output a ```mermaid fenced block (e.g. `flowchart TD`, `sequenceDiagram`, `mindmap`) followed by a clear explanation.\n' +
+        '3. **Interactive UI / Artifacts**: Output a ```artifact-html fenced block with self-contained HTML/CSS/JS to render a live interactive widget or UI preview.\n' +
+        '4. **Mathematics (LaTeX)**: Always display math symbols and equations cleanly using LaTeX (`$...$` for inline math, `$$...$$` for display math) without extra spaces inside delimiters (e.g. `$x^2 + y^2 = z^2$`, not `$ x^2 $`). Never place math formulas inside markdown code blocks (```).\n' +
+        '5. **Handwritten Notes & Math Understanding**: Process uploaded images natively as a multimodal model—analyzing visual strokes, spatial layout, fraction bars, exponents, cancellations, arrows, and surrounding context together rather than relying only on traditional OCR. For handwritten math notes or sums, transcribe every step in LaTeX (`$...$` / `$$...$$`), verify each line, pinpoint any mistake on the exact step where it occurs, and walk through the corrected solution clearly.' +
+        (memoryContext
+          ? `\n\nPrior Conversation Memory (from the user's local device history — use this to connect follow-up questions to earlier chats when relevant):\n${memoryContext}`
+          : '') +
+        (customInstructions ? `\n\nUser Custom Instructions:\n${customInstructions}` : '') +
+        (mathPdfSkill ? `\n\n${mathPdfSkill}` : ''),
+    },
+    ...messages.map((message) => ({
+      role: message.role,
+      content: message.imageDataUrl
+        ? [
+            { type: 'text', text: message.text },
+            { type: 'image_url', image_url: { url: message.imageDataUrl } },
+          ]
+        : message.text,
+    })),
+  ]
+
+  const encoder = new TextEncoder()
+  const decoder = new TextDecoder()
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      const generatedImageFallback: string[] = []
+      let emittedAnyContent = false
+      const emit = (payload: Record<string, unknown>) => {
+        if (payload.type === 'content' && typeof payload.text === 'string' && payload.text.trim()) {
+          emittedAnyContent = true
+        }
+        controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`))
+      }
+
+      try {
+        let activeModel = selectedModel
+        const hasImageInput = messages.some((m) => Boolean(m.imageDataUrl))
+        const fallbackModels = hasImageInput
+          ? ['nvidia/nemotron-3.5-super-vl-120b-a12b', 'mistralai/mistral-large-4-1t-a52b']
+          : [
+              'nvidia/nemotron-3.5-super-vl-120b-a12b',
+              'nvidia/nemotron-3.5-lightning-30b-a3b',
+              'nvidia/nemotron-3.5-bolt-e4b',
+            ]
+        const triedModels = new Set<string>([activeModel])
+        const pickNextFallback = () => {
+          const next = fallbackModels.find((m) => !triedModels.has(m))
+          if (next) triedModels.add(next)
+          return next
+        }
+        const heartbeat = setInterval(() => {
+          try {
+            emit({ type: 'ping' })
+          } catch {
+            // Stream closed
+          }
+        }, 8000)
+
+        try {
+          for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
+            const callUpstream = (
+              modelId: string,
+              msgs: Array<Record<string, unknown>>,
+              includeExtras: boolean,
+            ) =>
+              fetch(NVIDIA_URL, {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${apiKey}`,
+                  Accept: 'text/event-stream',
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  model: modelId,
+                  messages: msgs,
+                  tools:
+                    includeExtras && round < MAX_TOOL_ROUNDS
+                      ? [WEB_SEARCH_TOOL, GENERATE_IMAGE_TOOL, CREATE_DIAGRAM_TOOL, CREATE_PDF_TOOL]
+                      : undefined,
+                  tool_choice: includeExtras && round < MAX_TOOL_ROUNDS ? 'auto' : undefined,
+                  max_tokens: 4096,
+                  stream: true,
+                  temperature: 0.5,
+                  top_p: 1,
+                  ...(includeExtras && reasoningEffort !== 'off'
+                    ? { reasoning_effort: reasoningEffort }
+                    : {}),
+                }),
+                signal: AbortSignal.any([request.signal, AbortSignal.timeout(45_000)]),
+              })
+
+            let upstream: Response | null = null
+            try {
+              upstream = await callUpstream(activeModel, conversation, true)
+            } catch {
+              upstream = null
+            }
+
+            // Graceful fallback if a model rejects image_url, tools, or reasoning_effort
+            if (upstream && (upstream.status === 400 || upstream.status === 422)) {
+              const safeConversation = messages.some((m) => m.imageDataUrl)
+                ? conversation.map((msg) =>
+                    Array.isArray(msg.content)
+                      ? {
+                          ...msg,
+                          content:
+                            msg.content
+                              .filter(
+                                (part): part is { type: string; text?: string } =>
+                                  part.type === 'text',
+                              )
+                              .map((part) => part.text ?? '')
+                              .join('\n') +
+                            '\n[Note: User attached an image, but the selected model could not process image inputs.]',
+                        }
+                      : msg,
+                  )
+                : conversation
+              try {
+                upstream = await callUpstream(activeModel, safeConversation, false)
+              } catch {
+                upstream = null
+              }
+            }
+
+            // Retry with fallback model on timeout, rate-limit, or transient server error
+            if (!upstream || !upstream.ok || !upstream.body) {
+              while (true) {
+                const fb = pickNextFallback()
+                if (!fb) break
+                await new Promise((r) => setTimeout(r, 300))
+                try {
+                  const retry = await callUpstream(fb, conversation, fb !== 'nvidia/nemotron-3.5-bolt-e4b')
+                  if (retry.ok && retry.body) {
+                    activeModel = fb
+                    upstream = retry
+                    break
+                  }
+                } catch {
+                  // Try next fallback
+                }
+              }
+            }
+
+            if (!upstream || !upstream.ok || !upstream.body) {
+              const detail = upstream ? await upstream.text().catch(() => '') : ''
+              if (!emittedAnyContent) {
+                if (upstream?.status === 520 && detail.includes('Origin is disallowed')) {
+                  emit({
+                    type: 'error',
+                    error:
+                      "NVIDIA's API domain is blocked by this workspace's internet access settings.",
+                  })
+                } else {
+                  emit({
+                    type: 'error',
+                    error: detail.toLowerCase().includes('rate')
+                      ? 'The model is rate limited. Please retry shortly.'
+                      : 'The model request failed.',
+                  })
+                }
+              }
+              break
+            }
+
+            const reader = upstream.body.getReader()
+            let buffer = ''
+            let roundContent = ''
+            const toolCalls = new Map<number, ToolCallAccumulator>()
+
+            const processLine = (line: string) => {
+              const payload = line.trim().replace(/^data:\s*/, '')
+              if (!payload || payload === '[DONE]') return
+              try {
+                const event = JSON.parse(payload) as {
+                  choices?: Array<{
+                    delta?: {
+                      content?: string
+                      reasoning_content?: string
+                      reasoning?: string
+                      tool_calls?: Array<{
+                        index?: number
+                        id?: string
+                        function?: { name?: string; arguments?: string }
+                      }>
+                    }
+                  }>
+                }
+                const delta = event.choices?.[0]?.delta
+                if (!delta) return
+
+                const reasoning = delta.reasoning_content ?? delta.reasoning
+                if (reasoning && reasoningEffort !== 'off') {
+                  const cleanReasoning = stripEmojis(reasoning)
+                  if (cleanReasoning) emit({ type: 'thinking', text: cleanReasoning })
+                }
+                if (delta.content) {
+                  roundContent += delta.content
+                  emit({ type: 'content', text: delta.content })
+                }
+                if (delta.tool_calls) {
+                  for (const tc of delta.tool_calls) {
+                    const idx = tc.index ?? 0
+                    const existing = toolCalls.get(idx) ?? {
+                      id: tc.id || `call_${idx}`,
+                      name: '',
+                      arguments: '',
+                    }
+                    if (tc.id) existing.id = tc.id
+                    if (tc.function?.name) existing.name += tc.function.name
+                    if (tc.function?.arguments) existing.arguments += tc.function.arguments
+                    toolCalls.set(idx, existing)
+                  }
+                }
+              } catch {
+                // Ignore keep-alive or provider metadata lines.
+              }
+            }
+
+            try {
+              while (true) {
+                const { done, value } = await reader.read()
+                if (done) break
+                buffer += decoder.decode(value, { stream: true })
+                const lines = buffer.split('\n')
+                buffer = lines.pop() ?? ''
+                for (const line of lines) processLine(line)
+              }
+              if (buffer.trim()) processLine(buffer)
+            } catch {
+              // If the stream drops mid-response after partial output, keep what we have cleanly.
+              if (!emittedAnyContent && toolCalls.size === 0) {
+                const fb = pickNextFallback()
+                if (fb) {
+                  activeModel = fb
+                  continue
+                }
+              }
+              break
+            } finally {
+              reader.releaseLock()
+            }
+
+            if (toolCalls.size === 0) {
+              // If upstream returned empty content (e.g. spent tokens only on reasoning), retry once with fallback model
+              if (!roundContent.trim() && !emittedAnyContent) {
+                const fb = pickNextFallback()
+                if (fb) {
+                  activeModel = fb
+                  continue
+                }
+              }
+              break
+            }
+
+            const resolvedCalls = Array.from(toolCalls.values())
+            conversation.push({
+              role: 'assistant',
+              content: roundContent || null,
+              tool_calls: resolvedCalls.map((call) => ({
+                id: call.id,
+                type: 'function',
+                function: { name: call.name, arguments: call.arguments },
+              })),
+            })
+
+            for (const call of resolvedCalls) {
+              if (call.name === 'web_search') {
+                let query = ''
+                try {
+                  const parsed = JSON.parse(call.arguments || '{}') as { query?: string }
+                  query = (parsed.query ?? '').trim()
+                } catch {
+                  query = ''
+                }
+                if (!query) {
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({ results: [] }),
+                  })
+                  continue
+                }
+
+                emit({ type: 'tool_start', tool: 'web_search', query })
+                const results = await performWebSearch(query)
+                emit({ type: 'tool_result', tool: 'web_search', query, results })
+
+                const compactResults = results.map((r) => ({
+                  title: r.title,
+                  url: r.url,
+                  snippet: r.snippet.slice(0, 240),
+                  source: r.source,
+                  ...(r.imageUrl ? { imageUrl: r.imageUrl } : {}),
+                }))
+                conversation.push({
+                  role: 'tool',
+                  tool_call_id: call.id,
+                  content: JSON.stringify({ query, results: compactResults }),
+                })
+              } else if (call.name === 'generate_image') {
+                let prompt = ''
+                try {
+                  const parsed = JSON.parse(call.arguments || '{}') as { prompt?: string }
+                  prompt = (parsed.prompt ?? '').trim()
+                } catch {
+                  prompt = ''
+                }
+                if (!prompt) {
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({ error: 'Missing prompt' }),
+                  })
+                  continue
+                }
+
+                emit({ type: 'tool_start', tool: 'generate_image', query: prompt })
+                try {
+                  const url = await generateImageAsset(prompt, apiKey)
+                  const results: SearchResult[] = [
+                    {
+                      title: prompt,
+                      url,
+                      snippet: 'Generated with FLUX.1-schnell',
+                      source: 'Image Studio',
+                      imageUrl: url,
+                    },
+                  ]
+                  emit({ type: 'tool_result', tool: 'generate_image', query: prompt, results })
+                  generatedImageFallback.push(`![${prompt}](${url})`)
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({ prompt, imageUrl: url }),
+                  })
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : 'Image generation failed'
+                  emit({ type: 'tool_result', tool: 'generate_image', query: prompt, results: [] })
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({ error: msg }),
+                  })
+                }
+              } else if (call.name === 'create_diagram') {
+                let title = 'Diagram'
+                let mermaid = ''
+                try {
+                  const repaired = (call.arguments || '{}').replace(/\\(?!["\\/bfnrtu])/g, '\\\\')
+                  const parsed = JSON.parse(repaired) as { title?: string; mermaid?: string }
+                  title = (parsed.title ?? 'Diagram').trim()
+                  mermaid = (parsed.mermaid ?? '').trim()
+                } catch {
+                  mermaid = ''
+                }
+                if (!mermaid) {
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({ error: 'Missing mermaid diagram syntax.' }),
+                  })
+                  continue
+                }
+                emit({ type: 'tool_start', tool: 'create_diagram', query: title })
+                try {
+                  const storedName = await saveDiagramPng(mermaid, title)
+                  const url = `/api/files/${storedName}`
+                  emit({
+                    type: 'tool_result',
+                    tool: 'create_diagram',
+                    query: title,
+                    results: [
+                      {
+                        title,
+                        url,
+                        snippet: 'Crisp PNG diagram generated',
+                        source: 'Diagram',
+                        imageUrl: url,
+                      },
+                    ],
+                  })
+                  generatedImageFallback.push(`![${title}](${url})`)
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({ title, imageUrl: url }),
+                  })
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : 'Diagram rendering failed'
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({ error: msg }),
+                  })
+                }
+              } else if (call.name === 'create_pdf') {
+                const parsed = parsePdfToolArgs(call.arguments || '{}')
+                const title = (parsed.title ?? 'Julius Document').trim()
+                const sections = parsed.sections
+                if (sections.length === 0) {
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({
+                      error:
+                        'create_pdf failed: sections array was empty or JSON had unescaped backslashes. Retry create_pdf with non-empty sections and properly escaped JSON.',
+                    }),
+                  })
+                  continue
+                }
+                emit({ type: 'tool_start', tool: 'create_pdf', query: title })
+                try {
+                  const pdf = await createPdfFile({
+                    filename: parsed.filename,
+                    title,
+                    subtitle: parsed.subtitle,
+                    sections,
+                  })
+                  const url = `/api/files/${pdf.storedName}`
+                  emit({
+                    type: 'pdf_file',
+                    url,
+                    filename: pdf.displayName,
+                    title,
+                    pageCount: pdf.pageCount,
+                  })
+                  emit({
+                    type: 'tool_result',
+                    tool: 'create_pdf',
+                    query: title,
+                    results: [
+                      {
+                        title: `${pdf.displayName} (${pdf.pageCount} pages, ${pdf.equationCount} equations, ${pdf.diagramCount} diagrams)`,
+                        url,
+                        snippet: 'PDF ready to open or download',
+                        source: 'PDF',
+                      },
+                    ],
+                  })
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({
+                      verified: true,
+                      url,
+                      filename: pdf.displayName,
+                      title,
+                      pageCount: pdf.pageCount,
+                      sectionCount: pdf.sectionCount,
+                      equationCount: pdf.equationCount,
+                      diagramCount: pdf.diagramCount,
+                      charCount: pdf.charCount,
+                    }),
+                  })
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : 'PDF creation failed'
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({ error: msg }),
+                  })
+                }
+              } else {
+                conversation.push({
+                  role: 'tool',
+                  tool_call_id: call.id,
+                  content: JSON.stringify({ error: `Unknown tool: ${call.name}` }),
+                })
+              }
+            }
+          }
+
+          if (!emittedAnyContent && generatedImageFallback.length > 0) {
+            emit({ type: 'content', text: generatedImageFallback.join('\n\n') })
+          }
+        } finally {
+          clearInterval(heartbeat)
+        }
+
+        controller.close()
+      } catch (error) {
+        if (request.signal.aborted) {
+          controller.close()
+        } else {
+          emit({
+            type: 'error',
+            error: error instanceof Error ? error.message : 'Could not reach NVIDIA.',
+          })
+          controller.close()
+        }
+      }
+    },
+  })
+
+  return new Response(stream, {
+    headers: {
+      ...CORS_HEADERS,
+      'Cache-Control': 'no-store',
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  })
+}

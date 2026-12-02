@@ -1,0 +1,18 @@
+{
+  "name": "Julius Web",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "24"
+    }
+  },
+  "forwardPorts": [3000],
+  "portsAttributes": {
+    "3000": {
+      "label": "Julius Web",
+      "onAutoForward": "openBrowser"
+    }
+  },
+  "postCreateCommand": "npm install -g pnpm@10 && pnpm install --frozen-lockfile",
+  "postStartCommand": "nohup pnpm dev > /tmp/julius.log 2>&1 &"
+}

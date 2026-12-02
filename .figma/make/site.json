@@ -1,0 +1,10 @@
+{
+  "description": "A dark, polished AI workspace for chatting with models, managing conversations, and previewing artifacts in one streamlined interface.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}

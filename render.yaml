@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: julius-web
+    runtime: node
+    plan: free
+    buildCommand: npm install -g pnpm@10 && pnpm install --frozen-lockfile && pnpm run build
+    startCommand: npx next start --port $PORT --hostname 0.0.0.0
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: '24'
+      - key: NVIDIA_API_KEY
+        sync: false
