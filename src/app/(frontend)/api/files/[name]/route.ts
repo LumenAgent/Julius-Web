@@ -22,11 +22,13 @@ export async function GET(
     const lower = name.toLowerCase()
     const contentType = lower.endsWith('.pdf')
       ? 'application/pdf'
-      : lower.endsWith('.webp')
-        ? 'image/webp'
-        : lower.endsWith('.jpg') || lower.endsWith('.jpeg')
-          ? 'image/jpeg'
-          : 'image/png'
+      : lower.endsWith('.svg')
+        ? 'image/svg+xml'
+        : lower.endsWith('.webp')
+          ? 'image/webp'
+          : lower.endsWith('.jpg') || lower.endsWith('.jpeg')
+            ? 'image/jpeg'
+            : 'image/png'
 
     const url = new URL(request.url)
     const download = url.searchParams.get('download') === '1'

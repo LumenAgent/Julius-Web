@@ -201,14 +201,113 @@ export async function saveDiagramPng(
   code: string,
   title?: string,
 ): Promise<{ storedName: string; dataUrl: string }> {
-  const rendered = await renderMermaidToPng(code, title)
-  if (!rendered) {
+  // 1. Try Kroki Mermaid PNG service (fast, 4s timeout)
+  try {
+    const res = await fetch('https://kroki.io/mermaid/png', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: code,
+      signal: AbortSignal.timeout(4000),
+    })
+    if (res.ok) {
+      const buf = Buffer.from(await res.arrayBuffer())
+      const meta = await sharp(buf).metadata()
+      if (meta.width && meta.height) {
+        const storedName = await saveGeneratedImage(buf, 'png')
+        return {
+          storedName,
+          dataUrl: `data:image/png;base64,${buf.toString('base64')}`,
+        }
+      }
+    }
+  } catch {
+    // Fall through to local vector SVG flowchart renderer
+  }
+
+  // 2. Local crisp vector SVG flowchart (never depends on server system fonts)
+  const svgStr = buildLocalFlowchartSvg(code, title)
+  if (!svgStr) {
     throw new Error('Could not render diagram.')
   }
-  const storedName = await saveGeneratedImage(rendered.data, 'png')
+  const svgBuf = Buffer.from(svgStr, 'utf8')
+  const storedName = await saveGeneratedImage(svgBuf, 'svg')
   return {
     storedName,
-    dataUrl: `data:image/png;base64,${rendered.data.toString('base64')}`,
+    dataUrl: `data:image/svg+xml;base64,${svgBuf.toString('base64')}`,
+  }
+}
+
+function buildLocalFlowchartSvg(code: string, title?: string): string | null {
+  try {
+    const nodes = new Map<string, string>()
+    const edges: Array<{ from: string; to: string; label?: string }> = []
+    for (const rawLine of code.split('\n')) {
+      const line = rawLine.trim()
+      if (!line || /^(flowchart|graph|subgraph|end|classDef|style)\b/i.test(line)) continue
+      const edgeMatch = line.match(
+        /^([A-Za-z0-9_]+)(?:\[([^\]]+)\]|\(([^)]+)\)|\{([^}]+)\})?\s*--+>(?:\|([^|]+)\|)?\s*([A-Za-z0-9_]+)(?:\[([^\]]+)\]|\(([^)]+)\)|\{([^}]+)\})?/,
+      )
+      if (edgeMatch) {
+        const [, id1, l1a, l1b, l1c, eLabel, id2, l2a, l2b, l2c] = edgeMatch
+        if (!nodes.has(id1)) nodes.set(id1, (l1a || l1b || l1c || id1).replace(/^"|"$/g, ''))
+        if (!nodes.has(id2)) nodes.set(id2, (l2a || l2b || l2c || id2).replace(/^"|"$/g, ''))
+        edges.push({ from: id1, to: id2, label: eLabel?.trim() })
+      }
+    }
+    const list = Array.from(nodes.entries()).slice(0, 14)
+    if (list.length === 0) return null
+
+    const boxW = 460
+    const boxH = 52
+    const gap = 36
+    const padX = 40
+    const titleOffset = title ? 46 : 0
+    const padTop = 28 + titleOffset
+    const svgW = boxW + padX * 2
+    const svgH = padTop + 28 + list.length * boxH + (list.length - 1) * gap
+
+    const pos = new Map<string, number>()
+    list.forEach(([id], idx) => pos.set(id, idx))
+
+    const titleSvg = title
+      ? `<text x="${svgW / 2}" y="36" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#18181b">${escapeXml(title.slice(0, 56))}</text>`
+      : ''
+
+    const boxesSvg = list
+      .map(([, label], idx) => {
+        const y = padTop + idx * (boxH + gap)
+        const clean = label.trim()
+        const mid = clean.length > 44 ? clean.lastIndexOf(' ', 44) : -1
+        const line1 = mid > 0 ? clean.slice(0, mid) : clean.slice(0, 52)
+        const line2 = mid > 0 ? clean.slice(mid + 1, mid + 52) : ''
+        const textSvg = line2
+          ? `<text x="${svgW / 2}" y="${y + 22}" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#18181b">${escapeXml(line1)}</text>
+             <text x="${svgW / 2}" y="${y + 39}" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#18181b">${escapeXml(line2)}</text>`
+          : `<text x="${svgW / 2}" y="${y + 31}" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#18181b">${escapeXml(line1)}</text>`
+
+        const nextEdge = edges.find((e) => pos.get(e.from) === idx && pos.get(e.to) === idx + 1)
+        const arrow =
+          idx < list.length - 1
+            ? `<line x1="${svgW / 2}" y1="${y + boxH}" x2="${svgW / 2}" y2="${y + boxH + gap - 5}" stroke="#64646b" stroke-width="2" />
+               <polygon points="${svgW / 2 - 5},${y + boxH + gap - 9} ${svgW / 2 + 5},${y + boxH + gap - 9} ${svgW / 2},${y + boxH + gap}" fill="#64646b" />
+               ${
+                 nextEdge?.label
+                   ? `<rect x="${svgW / 2 + 8}" y="${y + boxH + gap / 2 - 10}" width="${Math.min(120, nextEdge.label.length * 7 + 14)}" height="18" rx="4" fill="#f1efe9" />
+                      <text x="${svgW / 2 + 15}" y="${y + boxH + gap / 2 + 3}" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#4b4b52">${escapeXml(nextEdge.label.slice(0, 16))}</text>`
+                   : ''
+               }`
+            : ''
+        return `
+          <rect x="${padX}" y="${y}" width="${boxW}" height="${boxH}" rx="12" fill="#faf9f6" stroke="#c8b896" stroke-width="2" />
+          ${textSvg}
+          ${arrow}
+        `
+      })
+      .join('\n')
+
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}"><rect width="100%" height="100%" fill="#ffffff"/>${titleSvg}${boxesSvg}</svg>`
+  } catch {
+    return null
   }
 }
 
@@ -233,7 +332,7 @@ export function getStoredFilePath(name: string): string {
 
 export async function saveGeneratedImage(
   data: string | Buffer,
-  ext: 'png' | 'jpg' | 'webp' = 'png',
+  ext: 'png' | 'jpg' | 'webp' | 'svg' = 'png',
 ): Promise<string> {
   const dir = await ensureDir()
   const buffer =
