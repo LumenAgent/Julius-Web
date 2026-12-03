@@ -751,6 +751,59 @@ function drawReplacementInVisibleBox(options: {
   })
 }
 
+export async function extractServerOcrSpansFromImages(
+  pageImageDataUrls: string[],
+  pages: ReturnType<PDFDocument['getPages']>,
+): Promise<PdfTextSpanInput[]> {
+  const spans: PdfTextSpanInput[] = []
+  if (!pageImageDataUrls.length) return spans
+  try {
+    const { createWorker } = await import('tesseract.js')
+    const worker = await createWorker('eng', 1, { cachePath: os.tmpdir() })
+    try {
+      for (let idx = 0; idx < Math.min(pageImageDataUrls.length, pages.length); idx++) {
+        const dataUrl = pageImageDataUrls[idx]
+        const page = pages[idx]
+        if (!dataUrl || !page) continue
+        const b64 = dataUrl.replace(/^data:image\/\w+;base64,/, '')
+        const imgBuf = Buffer.from(b64, 'base64')
+        const meta = await sharp(imgBuf).metadata()
+        const imgW = meta.width || 1200
+        const imgH = meta.height || 850
+        const cb = page.getCropBox()
+        const rot = ((page.getRotation().angle % 360) + 360) % 360
+        const visW = rot === 90 || rot === 270 ? cb.height : cb.width
+        const visH = rot === 90 || rot === 270 ? cb.width : cb.height
+
+        const { data } = await worker.recognize(imgBuf, {}, { blocks: true })
+        const words =
+          data.blocks?.flatMap((b) =>
+            b.paragraphs.flatMap((par) => par.lines.flatMap((ln) => ln.words)),
+          ) ?? []
+        for (const w of words) {
+          if (!w.text?.trim() || spans.length >= 2500) continue
+          const { x0, y0, x1, y1 } = w.bbox
+          spans.push({
+            page: idx + 1,
+            str: w.text.trim(),
+            x: (x0 / imgW) * visW,
+            y: visH * (1 - y1 / imgH),
+            width: Math.max(4, ((x1 - x0) / imgW) * visW),
+            height: Math.max(6, ((y1 - y0) / imgH) * visH),
+            pageWidth: visW,
+            pageHeight: visH,
+          })
+        }
+      }
+    } finally {
+      await worker.terminate()
+    }
+  } catch {
+    // Graceful fallback if OCR worker unavailable
+  }
+  return spans
+}
+
 export async function editPdfFile(input: {
   pdfBase64: string
   filename?: string
@@ -758,6 +811,7 @@ export async function editPdfFile(input: {
   replaceText?: string
   edits?: Array<{ findText: string; replaceText: string }>
   textSpans?: PdfTextSpanInput[]
+  scannedPageImages?: string[]
   replacements?: PdfBoxReplacement[]
 }): Promise<{
   storedName: string
@@ -782,10 +836,21 @@ export async function editPdfFile(input: {
       : []),
   ].filter((p) => p.findText.trim().length > 0)
 
+  // Server-side OCR fallback if client textSpans are missing on a scanned PDF
+  let activeSpans = input.textSpans ?? []
+  if (
+    findReplacePairs.length > 0 &&
+    activeSpans.length === 0 &&
+    input.scannedPageImages &&
+    input.scannedPageImages.length > 0
+  ) {
+    activeSpans = await extractServerOcrSpansFromImages(input.scannedPageImages, pages)
+  }
+
   // 1. Exact + OCR-tolerant single/multi-word span matching across ALL pages
-  if (findReplacePairs.length > 0 && input.textSpans && input.textSpans.length > 0) {
+  if (findReplacePairs.length > 0 && activeSpans.length > 0) {
     const spansByPage = new Map<number, PdfTextSpanInput[]>()
-    for (const sp of input.textSpans) {
+    for (const sp of activeSpans) {
       const list = spansByPage.get(sp.page) ?? []
       list.push(sp)
       spansByPage.set(sp.page, list)
@@ -920,8 +985,9 @@ export async function editPdfFile(input: {
     }
   }
 
-  // 2. Explicit coordinate box replacements (percentage from top-left)
-  for (const rep of input.replacements ?? []) {
+  // 2. Explicit coordinate box replacements (only used when no text-span edits matched, or when no findText/edits were provided)
+  if (editsApplied === 0 || findReplacePairs.length === 0) {
+    for (const rep of input.replacements ?? []) {
     const targetPages =
       typeof rep.page === 'number' && rep.page >= 1 && rep.page <= pages.length
         ? [pages[rep.page - 1]]
@@ -953,6 +1019,7 @@ export async function editPdfFile(input: {
       })
       editsApplied++
     }
+  }
   }
 
   if (editsApplied === 0) {

@@ -34,6 +34,7 @@ const localLanOrigins = (() => {
 
 const nextConfig: NextConfig = {
   devIndicators: false,
+  serverExternalPackages: ['tesseract.js'],
   webpack: (webpackConfig) => {
     webpackConfig.resolve.extensionAlias = {
       '.cjs': ['.cts', '.cjs'],

@@ -783,7 +783,7 @@ export async function POST(request: Request) {
           '2. Is the replacement text aligned inside its table cell/box, matching the font size of surrounding labels, with zero old letters peeking out and zero border lines erased/overlapped?\n' +
           '3. For custom scripted PDFs, is the layout clean with no overlapping text, clipping, or blank pages?\n\n' +
           'IMPORTANT: If the rendered image ALREADY displays the requested final text cleanly on all pages and no old text remains visible, DO NOT call any tool—reply ONLY with JSON: {"passed": true, "summary": "brief note"}.\n' +
-          'ONLY call `edit_pdf` or `generate_custom_pdf` if you directly observe a defect in the rendered page images (missed page, wrong/old text still visible, misaligned text, wrong font size, border clipped).',
+          'If ANY page has a defect, call `edit_pdf` using `edits: [{ findText, replaceText }]` first (prefer text/OCR matching over guessed boxes). Only use `replacements` if no text match exists, keeping `heightPercent` tight (1.8 to 2.5) so borders are never erased.',
       },
       {
         role: 'user',
@@ -1753,6 +1753,13 @@ export async function POST(request: Request) {
                 } catch {
                   args = {}
                 }
+                const latestPdfImages = [...messages]
+                  .reverse()
+                  .flatMap((m) => [
+                    ...(m.imageDataUrls ?? []),
+                    ...(m.imageDataUrl ? [m.imageDataUrl] : []),
+                  ])
+                  .slice(0, 4)
                 emitStatus('edit_pdf', 'Editing uploaded PDF…', latestPdfDoc.name)
                 emit({ type: 'tool_start', tool: 'create_pdf', query: args.filename || latestPdfDoc.name })
                 try {
@@ -1763,6 +1770,7 @@ export async function POST(request: Request) {
                     replaceText: args.replaceText,
                     edits: args.edits,
                     textSpans: latestPdfDoc.textSpans,
+                    scannedPageImages: latestPdfImages,
                     replacements: args.replacements,
                   })
                   const url = `/api/files/${edited.storedName}`
