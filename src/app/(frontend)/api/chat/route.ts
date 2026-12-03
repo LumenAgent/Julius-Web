@@ -5,6 +5,7 @@ import { CORS_HEADERS, corsPreflight } from '@/lib/cors'
 import {
   createPdfFile,
   editPdfFile,
+  listSavedPdfTemplates,
   runCustomPdfScript,
   saveDiagramPng,
   saveGeneratedImage,
@@ -40,6 +41,7 @@ const MODEL_DISPLAY_NAMES: Record<string, string> = {
   'nvidia/nemotron-3.5-super-vl-120b-a12b': 'Nemotron 3.5 Super VL',
   'moonshotai/kimi-k3.1-pro': 'Kimi K3.1 Pro',
   'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning': 'Nemotron 3 Nano Omni',
+  'nvidia/nemotron-3-ultra-550b-a55b': 'Nemotron 3 Ultra 550B',
   'nvidia/nemotron-3.5-bolt-e4b': 'Nemotron 3.5 Bolt',
 }
 
@@ -343,36 +345,78 @@ function invalid(message: string, status = 400) {
   return Response.json({ error: message }, { status, headers: CORS_HEADERS })
 }
 
-function selectModelForComplexity(
+function analyzeAndSelectModel(
   requestedKey: keyof typeof ALLOWED_MODELS,
   messages: IncomingMessage[],
-): string {
+): { modelId: string; shiftedFrom?: string; reason?: string } {
+  const requestedId = ALLOWED_MODELS[requestedKey]
   const hasImage = messages.some(
     (m) => Boolean(m.imageDataUrl) || Boolean(m.imageDataUrls && m.imageDataUrls.length > 0),
   )
-  const lastText = (messages[messages.length - 1]?.text ?? '').toLowerCase()
+  const hasPdfWithBytes = messages.some((m) =>
+    Boolean(m.documents?.some((d) => d.kind === 'pdf' && Boolean(d.pdfBase64))),
+  )
   const hasDocs = messages.some((m) => Boolean(m.documents && m.documents.length > 0))
+  const lastText = (messages[messages.length - 1]?.text ?? '').toLowerCase()
 
-  if (hasImage) {
-    if (requestedKey === 'mistral-large-4') return ALLOWED_MODELS['mistral-large-4']
-    return ALLOWED_MODELS['nemotron-3.5-super-vl']
-  }
-
-  if (requestedKey !== 'nemotron-3.5-lightning') {
-    return ALLOWED_MODELS[requestedKey]
-  }
-
-  const needsDeepOrToolModel =
-    hasDocs ||
-    /\b(pdf|generate image|create image|draw|diagram|chart|plot|latest|current|news|who is|election|proof|theorem|derive|architecture|deep research|comprehensive|compare|algorithm)\b/.test(
+  const isPdfEditTask =
+    hasPdfWithBytes &&
+    /\b(change|replace|edit|modify|update|fix|rename|swap|correct|remove|redact)\b/.test(lastText)
+  const isScriptOrComplexPdfTask =
+    /\b(custom pdf|script|template|table|invoice|certificate|resume|title block|cad|sheet|layout|diagram|architecture|derive|proof|theorem|algorithm|deep research|comprehensive)\b/.test(
       lastText,
-    ) ||
-    lastText.length > 260
+    ) || lastText.length > 300
 
-  if (needsDeepOrToolModel) {
-    return ALLOWED_MODELS['nemotron-3.5-super-vl']
+  // 1. Vision / Scanned PDF / Image / In-place PDF editing -> always use a Vision-capable high-tier model
+  if (hasImage || isPdfEditTask) {
+    if (requestedKey === 'mistral-large-4') {
+      return { modelId: requestedId }
+    }
+    const target = ALLOWED_MODELS['nemotron-3.5-super-vl']
+    if (requestedId !== target) {
+      return {
+        modelId: target,
+        shiftedFrom: modelLabel(requestedId),
+        reason: isPdfEditTask
+          ? 'Vision & multi-page PDF editing capability required'
+          : 'Multimodal vision capability required',
+      }
+    }
+    return { modelId: target }
   }
-  return ALLOWED_MODELS['nemotron-3.5-lightning']
+
+  // 2. Complex non-vision PDF scripting / deep reasoning -> shift Lightning/Nano up to Nemotron 3 Ultra (550B)
+  if (
+    isScriptOrComplexPdfTask &&
+    (requestedKey === 'nemotron-3.5-lightning' || requestedKey === 'nemotron-3-nano-omni')
+  ) {
+    const ultra = 'nvidia/nemotron-3-ultra-550b-a55b'
+    return {
+      modelId: ultra,
+      shiftedFrom: modelLabel(requestedId),
+      reason: 'Upgraded to 550B Ultra for complex scripting, layout & reasoning',
+    }
+  }
+
+  // 3. Respect explicit user choice for Kimi / Mistral / Super VL
+  if (requestedKey !== 'nemotron-3.5-lightning') {
+    return { modelId: requestedId }
+  }
+
+  // 4. Document analysis or tool tasks -> upgrade Lightning to Super VL 120B
+  const needsToolUpgrade =
+    hasDocs || /\b(pdf|generate image|create image|draw|chart|plot|latest|current|news|compare)\b/.test(lastText)
+
+  if (needsToolUpgrade) {
+    const target = ALLOWED_MODELS['nemotron-3.5-super-vl']
+    return {
+      modelId: target,
+      shiftedFrom: modelLabel(requestedId),
+      reason: 'Upgraded to 120B Super VL for document & tool execution',
+    }
+  }
+
+  return { modelId: requestedId }
 }
 
 function stripEmojis(text: string): string {
@@ -827,23 +871,36 @@ export async function POST(request: Request) {
       ? body.customInstructions.trim().slice(0, 2000)
       : ''
 
-  const selectedModel = selectModelForComplexity(
+  const selection = analyzeAndSelectModel(
     modelKey as keyof typeof ALLOWED_MODELS,
     messages,
   )
+  const selectedModel = selection.modelId
 
-  let mathPdfSkill = ''
   const lastUserLower = (messages[messages.length - 1]?.text ?? '').toLowerCase()
-  if (/\b(pdf|document|report|notes|guide|summary)\b/.test(lastUserLower)) {
+  const hasPdfContext = messages.some((m) => Boolean(m.documents?.some((d) => d.kind === 'pdf')))
+  const loadSkill = async (filename: string) => {
     try {
-      mathPdfSkill = await fs.readFile(
-        path.join(process.cwd(), 'src/lib/skills/math-pdf.md'),
-        'utf8',
-      )
+      return await fs.readFile(path.join(process.cwd(), 'src/lib/skills', filename), 'utf8')
     } catch {
-      mathPdfSkill = ''
+      return ''
     }
   }
+
+  const [mathPdfSkill, pdfEditSkill, pdfScriptSkill, savedTemplates] = await Promise.all([
+    /\b(pdf|document|report|notes|guide|summary)\b/.test(lastUserLower)
+      ? loadSkill('math-pdf.md')
+      : Promise.resolve(''),
+    hasPdfContext || /\b(edit|change|replace|modify|rename|update|pdf)\b/.test(lastUserLower)
+      ? loadSkill('pdf-edit.md')
+      : Promise.resolve(''),
+    /\b(pdf|script|template|table|invoice|certificate|cad|title block|layout|custom)\b/.test(
+      lastUserLower,
+    )
+      ? loadSkill('pdf-script.md')
+      : Promise.resolve(''),
+    listSavedPdfTemplates(),
+  ])
 
   const today = new Date().toISOString().slice(0, 10)
   const conversation: Array<Record<string, unknown>> = [
@@ -872,7 +929,12 @@ export async function POST(request: Request) {
           ? `\n\nPrior Conversation Memory (from the user's local device history — use this to connect follow-up questions to earlier chats when relevant):\n${memoryContext}`
           : '') +
         (customInstructions ? `\n\nUser Custom Instructions:\n${customInstructions}` : '') +
-        (mathPdfSkill ? `\n\n${mathPdfSkill}` : ''),
+        (mathPdfSkill ? `\n\n${mathPdfSkill}` : '') +
+        (pdfEditSkill ? `\n\n${pdfEditSkill}` : '') +
+        (pdfScriptSkill ? `\n\n${pdfScriptSkill}` : '') +
+        (savedTemplates.length > 0
+          ? `\n\nSaved Custom PDF Script Templates (accessible via loadSavedTemplate(name)): ${savedTemplates.join(', ')}`
+          : ''),
     },
     ...messages.map((message) => ({
       role: message.role,
@@ -930,8 +992,9 @@ export async function POST(request: Request) {
         const fallbackModels = hasImageInput
           ? ['nvidia/nemotron-3.5-super-vl-120b-a12b', 'mistralai/mistral-large-4-1t-a52b']
           : [
-              'nvidia/nemotron-3.5-lightning-30b-a3b',
               'nvidia/nemotron-3.5-super-vl-120b-a12b',
+              'nvidia/nemotron-3-ultra-550b-a55b',
+              'nvidia/nemotron-3.5-lightning-30b-a3b',
               'nvidia/nemotron-3.5-bolt-e4b',
             ]
         const triedModels = new Set<string>([activeModel])
@@ -943,8 +1006,12 @@ export async function POST(request: Request) {
 
         emitStatus(
           'routing',
-          'Preparing model…',
-          `Model: ${modelLabel(activeModel)} · Thinking: ${reasoningEffort === 'off' ? 'Off' : reasoningEffort === 'medium' ? 'Medium' : 'High'}`,
+          selection.shiftedFrom
+            ? `Selected ${modelLabel(activeModel)}…`
+            : 'Preparing model…',
+          selection.shiftedFrom
+            ? `Shifted from ${selection.shiftedFrom} (${selection.reason}) · Thinking: ${reasoningEffort === 'off' ? 'Off' : reasoningEffort === 'medium' ? 'Medium' : 'High'}`
+            : `Model: ${modelLabel(activeModel)} · Thinking: ${reasoningEffort === 'off' ? 'Off' : reasoningEffort === 'medium' ? 'Medium' : 'High'}`,
         )
 
         const heartbeat = setInterval(() => {

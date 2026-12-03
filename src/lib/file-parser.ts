@@ -192,7 +192,7 @@ async function parsePdfFile(
   const avgCharsPerPage = pageCount > 0 ? combinedText.length / pageCount : 0
   let scannedPageImages: string[] | undefined
 
-  // If the PDF appears scanned or image-based (very little extractable text), render key pages + run OCR for exact word coordinates
+  // If the PDF appears scanned or image-based (very little extractable text), render key pages + run high-res OCR for exact word coordinates
   if (avgCharsPerPage < 50 && pageCount > 0) {
     const pagesToRender = Math.min(pageCount, 4)
     scannedPageImages = []
@@ -207,23 +207,34 @@ async function parsePdfFile(
       onProgress?.(`Rendering scanned page ${p}/${pagesToRender}…`)
       const page = await pdf.getPage(p)
       const baseViewport = page.getViewport({ scale: 1 })
-      const scale = Math.min(2.0, 1400 / Math.max(baseViewport.width, baseViewport.height))
-      const viewport = page.getViewport({ scale })
-      const canvas = document.createElement('canvas')
-      canvas.width = Math.max(1, Math.round(viewport.width))
-      canvas.height = Math.max(1, Math.round(viewport.height))
-      const ctx = canvas.getContext('2d')
-      if (ctx) {
-        await page.render({ canvas, canvasContext: ctx, viewport }).promise
+      // High-res temporary canvas (up to 2200px) for crisp OCR on small CAD title blocks
+      const ocrScale = Math.min(3.0, 2200 / Math.max(baseViewport.width, baseViewport.height))
+      const ocrViewport = page.getViewport({ scale: ocrScale })
+      const ocrCanvas = document.createElement('canvas')
+      ocrCanvas.width = Math.max(1, Math.round(ocrViewport.width))
+      ocrCanvas.height = Math.max(1, Math.round(ocrViewport.height))
+      const ocrCtx = ocrCanvas.getContext('2d')
+      if (ocrCtx) {
+        await page.render({ canvas: ocrCanvas, canvasContext: ocrCtx, viewport: ocrViewport }).promise
         ocrCanvases.push({
           page: p,
-          canvas,
+          canvas: ocrCanvas,
           pageWidth: baseViewport.width,
           pageHeight: baseViewport.height,
         })
-        const jpegUrl = canvas.toDataURL('image/jpeg', 0.8)
-        if (jpegUrl.length <= 950_000) {
-          scannedPageImages.push(jpegUrl)
+
+        // Downscaled JPEG (max 1200px) for compact network payload to vision model
+        const previewScale = Math.min(1, 1200 / Math.max(ocrCanvas.width, ocrCanvas.height))
+        const prevCanvas = document.createElement('canvas')
+        prevCanvas.width = Math.max(1, Math.round(ocrCanvas.width * previewScale))
+        prevCanvas.height = Math.max(1, Math.round(ocrCanvas.height * previewScale))
+        const prevCtx = prevCanvas.getContext('2d')
+        if (prevCtx) {
+          prevCtx.drawImage(ocrCanvas, 0, 0, prevCanvas.width, prevCanvas.height)
+          const jpegUrl = prevCanvas.toDataURL('image/jpeg', 0.78)
+          if (jpegUrl.length <= 900_000) {
+            scannedPageImages.push(jpegUrl)
+          }
         }
       }
     }

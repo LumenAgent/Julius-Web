@@ -586,6 +586,171 @@ export type PdfBoxReplacement = {
   align?: 'left' | 'center'
 }
 
+function normalizeOcrForMatch(str: string): string {
+  return str
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .replace(/O/g, '0')
+    .replace(/[IL]/g, '1')
+    .replace(/S/g, '5')
+    .replace(/Z/g, '2')
+    .replace(/B/g, '8')
+}
+
+function levenshtein(a: string, b: string): number {
+  if (a === b) return 0
+  if (!a.length) return b.length
+  if (!b.length) return a.length
+  const prev = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= a.length; i++) {
+    let diag = prev[0]
+    prev[0] = i
+    for (let j = 1; j <= b.length; j++) {
+      const nextDiag = prev[j]
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1
+      prev[j] = Math.min(prev[j] + 1, prev[j - 1] + 1, diag + cost)
+      diag = nextDiag
+    }
+  }
+  return prev[b.length]
+}
+
+function isFuzzyOcrMatch(candidate: string, needle: string): boolean {
+  const cLower = candidate.trim().toLowerCase().replace(/\s+/g, ' ')
+  const nLower = needle.trim().toLowerCase().replace(/\s+/g, ' ')
+  if (!nLower) return false
+  if (cLower.includes(nLower)) return true
+
+  const cNorm = normalizeOcrForMatch(candidate)
+  const nNorm = normalizeOcrForMatch(needle)
+  if (!nNorm || cNorm.length < Math.max(3, nNorm.length - 2)) return false
+  if (cNorm.includes(nNorm)) return true
+
+  const maxDist = nNorm.length >= 8 ? 2 : nNorm.length >= 5 ? 1 : 0
+  if (maxDist === 0) return false
+  return levenshtein(cNorm, nNorm) <= maxDist
+}
+
+/**
+ * Transform a box from visible viewport coordinates (origin bottom-left in rotated viewport)
+ * into raw PDF CropBox/MediaBox coordinates, accounting for /Rotate (0, 90, 180, 270).
+ */
+function drawReplacementInVisibleBox(options: {
+  page: ReturnType<PDFDocument['getPages']>[number]
+  vBoxX: number
+  vBoxY: number
+  vBoxW: number
+  vBoxH: number
+  viewportW: number
+  viewportH: number
+  text: string
+  font: Awaited<ReturnType<PDFDocument['embedFont']>>
+  explicitFontSize?: number
+  align?: 'left' | 'center'
+}) {
+  const { page, vBoxX, vBoxY, vBoxW, vBoxH, viewportW, viewportH, text, font, explicitFontSize, align } =
+    options
+  const cb = page.getCropBox()
+  const rot = ((page.getRotation().angle % 360) + 360) % 360
+
+  const u0 = viewportW > 0 ? Math.max(0, Math.min(1, vBoxX / viewportW)) : 0
+  const v0 = viewportH > 0 ? Math.max(0, Math.min(1, vBoxY / viewportH)) : 0
+  const uw = viewportW > 0 ? Math.max(0.002, Math.min(1 - u0, vBoxW / viewportW)) : 0.1
+  const vh = viewportH > 0 ? Math.max(0.002, Math.min(1 - v0, vBoxH / viewportH)) : 0.03
+
+  // Compute physical box dimensions in visible space (points)
+  const visPageW = rot === 90 || rot === 270 ? cb.height : cb.width
+  const visPageH = rot === 90 || rot === 270 ? cb.width : cb.height
+  const physW = uw * visPageW
+  const physH = vh * visPageH
+
+  // Match original cap-height cleanly (~0.72 * fontSize) and keep inside cell width
+  let fontSize = explicitFontSize ?? Math.max(7, Math.min(20, physH * 0.88))
+  let textW = font.widthOfTextAtSize(text, fontSize)
+  while (textW > physW + 10 && fontSize > 6.5) {
+    fontSize -= 0.5
+    textW = font.widthOfTextAtSize(text, fontSize)
+  }
+
+  // Whiteout box: slight horizontal margin if replacement is wider, tight vertical margin to avoid clipping table borders
+  const drawVisW = Math.max(physW + 3, textW + 4)
+  const drawVisH = physH + 1
+  const drawVisX =
+    align === 'left'
+      ? Math.max(0, u0 * visPageW - 1.5)
+      : Math.max(0, u0 * visPageW + (physW - drawVisW) / 2)
+  const drawVisY = Math.max(0, v0 * visPageH - 0.5)
+
+  const textVisX =
+    align === 'left'
+      ? u0 * visPageW + 1
+      : u0 * visPageW + (physW - textW) / 2
+  const capHeight = fontSize * 0.72
+  const textVisY = v0 * visPageH + Math.max(0.5, (physH - capHeight) / 2)
+
+  const mapRectToRaw = (rx: number, ry: number, rw: number, rh: number) => {
+    const nu0 = rx / visPageW
+    const nv0 = ry / visPageH
+    const nuw = rw / visPageW
+    const nvh = rh / visPageH
+    if (rot === 90) {
+      return {
+        x: cb.x + (1 - nv0 - nvh) * cb.width,
+        y: cb.y + nu0 * cb.height,
+        width: nvh * cb.width,
+        height: nuw * cb.height,
+      }
+    }
+    if (rot === 180) {
+      return {
+        x: cb.x + (1 - nu0 - nuw) * cb.width,
+        y: cb.y + (1 - nv0 - nvh) * cb.height,
+        width: nuw * cb.width,
+        height: nvh * cb.height,
+      }
+    }
+    if (rot === 270) {
+      return {
+        x: cb.x + nv0 * cb.width,
+        y: cb.y + (1 - nu0 - nuw) * cb.height,
+        width: nvh * cb.width,
+        height: nuw * cb.height,
+      }
+    }
+    return {
+      x: cb.x + nu0 * cb.width,
+      y: cb.y + nv0 * cb.height,
+      width: nuw * cb.width,
+      height: nvh * cb.height,
+    }
+  }
+
+  const mapPointToRaw = (px: number, py: number) => {
+    const nu = px / visPageW
+    const nv = py / visPageH
+    if (rot === 90) return { x: cb.x + (1 - nv) * cb.width, y: cb.y + nu * cb.height }
+    if (rot === 180) return { x: cb.x + (1 - nu) * cb.width, y: cb.y + (1 - nv) * cb.height }
+    if (rot === 270) return { x: cb.x + nv * cb.width, y: cb.y + (1 - nu) * cb.height }
+    return { x: cb.x + nu * cb.width, y: cb.y + nv * cb.height }
+  }
+
+  const rawRect = mapRectToRaw(drawVisX, drawVisY, drawVisW, drawVisH)
+  page.drawRectangle({
+    ...rawRect,
+    color: rgb(1, 1, 1),
+  })
+
+  const rawPt = mapPointToRaw(textVisX, textVisY)
+  page.drawText(text, {
+    x: rawPt.x,
+    y: rawPt.y,
+    size: fontSize,
+    font,
+    color: rgb(0.08, 0.08, 0.1),
+    ...(rot !== 0 ? { rotate: degrees(rot) } : {}),
+  })
+}
+
 export async function editPdfFile(input: {
   pdfBase64: string
   filename?: string
@@ -617,7 +782,7 @@ export async function editPdfFile(input: {
       : []),
   ].filter((p) => p.findText.trim().length > 0)
 
-  // 1. Exact single-span and contiguous multi-word span matching
+  // 1. Exact + OCR-tolerant single/multi-word span matching across ALL pages
   if (findReplacePairs.length > 0 && input.textSpans && input.textSpans.length > 0) {
     const spansByPage = new Map<number, PdfTextSpanInput[]>()
     for (const sp of input.textSpans) {
@@ -626,64 +791,58 @@ export async function editPdfFile(input: {
       spansByPage.set(sp.page, list)
     }
 
-    for (const [pageNum, pageSpans] of spansByPage.entries()) {
-      const page = pages[pageNum - 1]
-      if (!page) continue
-      const mb = page.getMediaBox()
+    for (const pair of findReplacePairs) {
+      const matchedPageBoxes = new Map<
+        number,
+        { u: number; v: number; uw: number; vh: number; replaceText: string }
+      >()
 
-      // Sort top-to-bottom, left-to-right
-      const sorted = [...pageSpans].sort((a, b) => {
-        if (Math.abs(a.y - b.y) > Math.max(a.height, b.height) * 0.6) return b.y - a.y
-        return a.x - b.x
-      })
+      for (let pageNum = 1; pageNum <= pages.length; pageNum++) {
+        const page = pages[pageNum - 1]
+        const pageSpans = spansByPage.get(pageNum) ?? []
+        if (!page || pageSpans.length === 0) continue
 
-      for (const pair of findReplacePairs) {
-        const needleNorm = pair.findText.trim().toLowerCase().replace(/\s+/g, ' ')
+        const sorted = [...pageSpans].sort((a, b) => {
+          if (Math.abs(a.y - b.y) > Math.max(a.height, b.height) * 0.65) return b.y - a.y
+          return a.x - b.x
+        })
+
         const usedIndices = new Set<number>()
-
         for (let i = 0; i < sorted.length; i++) {
           if (usedIndices.has(i)) continue
           const startSpan = sorted[i]
-          const sx = startSpan.pageWidth > 0 ? mb.width / startSpan.pageWidth : 1
-          const sy = startSpan.pageHeight > 0 ? mb.height / startSpan.pageHeight : 1
 
-          // Check single-span match first
-          if (startSpan.str.toLowerCase().includes(needleNorm)) {
-            const boxX = mb.x + startSpan.x * sx
-            const boxY = mb.y + startSpan.y * sy
-            const boxW = startSpan.width * sx
-            const boxH = startSpan.height * sy
-            page.drawRectangle({
-              x: Math.max(mb.x, boxX - 2),
-              y: Math.max(mb.y, boxY - 2),
-              width: boxW + 4,
-              height: boxH + 4,
-              color: rgb(1, 1, 1),
-            })
-            const replacedStr = startSpan.str.replace(
-              new RegExp(pair.findText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'),
-              pair.replaceText,
-            )
-            let fontSize = Math.max(7, Math.min(24, boxH * 0.9))
-            let textW = helvetica.widthOfTextAtSize(replacedStr, fontSize)
-            while (textW > boxW + 10 && fontSize > 6) {
-              fontSize -= 0.5
-              textW = helvetica.widthOfTextAtSize(replacedStr, fontSize)
-            }
-            const drawX = boxW > textW ? boxX + (boxW - textW) / 2 : boxX
-            page.drawText(replacedStr, {
-              x: drawX,
-              y: boxY + boxH * 0.15,
-              size: fontSize,
+          if (isFuzzyOcrMatch(startSpan.str, pair.findText)) {
+            const finalText = startSpan.str.toLowerCase().includes(pair.findText.trim().toLowerCase())
+              ? startSpan.str.replace(
+                  new RegExp(pair.findText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'),
+                  pair.replaceText,
+                )
+              : pair.replaceText
+            drawReplacementInVisibleBox({
+              page,
+              vBoxX: startSpan.x,
+              vBoxY: startSpan.y,
+              vBoxW: startSpan.width,
+              vBoxH: startSpan.height,
+              viewportW: startSpan.pageWidth,
+              viewportH: startSpan.pageHeight,
+              text: finalText,
               font: helvetica,
-              color: rgb(0.08, 0.08, 0.1),
+            })
+            matchedPageBoxes.set(pageNum, {
+              u: startSpan.x / startSpan.pageWidth,
+              v: startSpan.y / startSpan.pageHeight,
+              uw: startSpan.width / startSpan.pageWidth,
+              vh: startSpan.height / startSpan.pageHeight,
+              replaceText: finalText,
             })
             usedIndices.add(i)
             editsApplied++
             continue
           }
 
-          // Check contiguous multi-word span match on same horizontal line (e.g. "DAVID" + "JULIUS")
+          // Multi-word span assembly along same horizontal line (handles "DAVID" + "JULIUS")
           let combined = startSpan.str.trim()
           let minX = startSpan.x
           let maxX = startSpan.x + startSpan.width
@@ -704,44 +863,64 @@ export async function editPdfFile(input: {
             maxY = Math.max(maxY, nextSpan.y + nextSpan.height)
             matchedIndices.push(j)
 
-            if (combined.toLowerCase().includes(needleNorm)) {
-              const boxX = mb.x + minX * sx
-              const boxY = mb.y + minY * sy
-              const boxW = (maxX - minX) * sx
-              const boxH = (maxY - minY) * sy
-              page.drawRectangle({
-                x: Math.max(mb.x, boxX - 3),
-                y: Math.max(mb.y, boxY - 2),
-                width: boxW + 6,
-                height: boxH + 4,
-                color: rgb(1, 1, 1),
-              })
-              let fontSize = Math.max(7, Math.min(24, boxH * 0.9))
-              let textW = helvetica.widthOfTextAtSize(pair.replaceText, fontSize)
-              while (textW > boxW + 12 && fontSize > 6) {
-                fontSize -= 0.5
-                textW = helvetica.widthOfTextAtSize(pair.replaceText, fontSize)
-              }
-              const drawX = boxW > textW ? boxX + (boxW - textW) / 2 : boxX
-              page.drawText(pair.replaceText, {
-                x: drawX,
-                y: boxY + boxH * 0.15,
-                size: fontSize,
+            if (isFuzzyOcrMatch(combined, pair.findText)) {
+              drawReplacementInVisibleBox({
+                page,
+                vBoxX: minX,
+                vBoxY: minY,
+                vBoxW: maxX - minX,
+                vBoxH: maxY - minY,
+                viewportW: startSpan.pageWidth,
+                viewportH: startSpan.pageHeight,
+                text: pair.replaceText,
                 font: helvetica,
-                color: rgb(0.08, 0.08, 0.1),
+              })
+              matchedPageBoxes.set(pageNum, {
+                u: minX / startSpan.pageWidth,
+                v: minY / startSpan.pageHeight,
+                uw: (maxX - minX) / startSpan.pageWidth,
+                vh: (maxY - minY) / startSpan.pageHeight,
+                replaceText: pair.replaceText,
               })
               for (const idx of matchedIndices) usedIndices.add(idx)
               editsApplied++
               break
             }
-            if (combined.length > needleNorm.length + 20) break
+            if (combined.length > pair.findText.length + 22) break
           }
+        }
+      }
+
+      // Cross-page template propagation: if uniform pages (e.g. 3 CAD sheets) matched on >=1 page
+      // and OCR missed the exact string on another page, apply cleanly at the matched normalized region.
+      if (matchedPageBoxes.size > 0 && matchedPageBoxes.size < pages.length) {
+        const template = Array.from(matchedPageBoxes.values())[0]
+        for (let pageNum = 1; pageNum <= pages.length; pageNum++) {
+          if (matchedPageBoxes.has(pageNum)) continue
+          const page = pages[pageNum - 1]
+          if (!page) continue
+          const cb = page.getCropBox()
+          const rot = ((page.getRotation().angle % 360) + 360) % 360
+          const visW = rot === 90 || rot === 270 ? cb.height : cb.width
+          const visH = rot === 90 || rot === 270 ? cb.width : cb.height
+          drawReplacementInVisibleBox({
+            page,
+            vBoxX: template.u * visW,
+            vBoxY: template.v * visH,
+            vBoxW: template.uw * visW,
+            vBoxH: template.vh * visH,
+            viewportW: visW,
+            viewportH: visH,
+            text: template.replaceText,
+            font: helvetica,
+          })
+          editsApplied++
         }
       }
     }
   }
 
-  // 2. Coordinate box replacements (works for explicit regions)
+  // 2. Explicit coordinate box replacements (percentage from top-left)
   for (const rep of input.replacements ?? []) {
     const targetPages =
       typeof rep.page === 'number' && rep.page >= 1 && rep.page <= pages.length
@@ -749,39 +928,28 @@ export async function editPdfFile(input: {
         : pages
 
     for (const page of targetPages) {
-      const mb = page.getMediaBox()
-      const x = mb.x + (Math.max(0, Math.min(100, rep.xPercent)) / 100) * mb.width
-      const w = (Math.max(1, Math.min(100, rep.widthPercent)) / 100) * mb.width
-      const h = (Math.max(1, Math.min(100, rep.heightPercent)) / 100) * mb.height
-      const y =
-        mb.y +
-        mb.height *
-          (1 - (Math.max(0, Math.min(100, rep.yPercent)) + Math.max(1, rep.heightPercent)) / 100)
+      const cb = page.getCropBox()
+      const rot = ((page.getRotation().angle % 360) + 360) % 360
+      const visW = rot === 90 || rot === 270 ? cb.height : cb.width
+      const visH = rot === 90 || rot === 270 ? cb.width : cb.height
+      const vBoxX = (Math.max(0, Math.min(100, rep.xPercent)) / 100) * visW
+      const vBoxW = (Math.max(1, Math.min(100, rep.widthPercent)) / 100) * visW
+      const vBoxH = (Math.max(1, Math.min(100, rep.heightPercent)) / 100) * visH
+      const vBoxY =
+        visH * (1 - (Math.max(0, Math.min(100, rep.yPercent)) + Math.max(1, rep.heightPercent)) / 100)
 
-      page.drawRectangle({
-        x,
-        y: Math.max(mb.y, y),
-        width: w,
-        height: h,
-        color: rgb(1, 1, 1),
-      })
-
-      const font = rep.bold ? helveticaBold : helvetica
-      let fontSize = rep.fontSize ?? Math.max(8, Math.min(18, h * 0.55))
-      let textW = font.widthOfTextAtSize(rep.text, fontSize)
-      while (textW > w - 6 && fontSize > 6) {
-        fontSize -= 0.5
-        textW = font.widthOfTextAtSize(rep.text, fontSize)
-      }
-      const drawX = rep.align === 'left' ? x + 4 : x + Math.max(2, (w - textW) / 2)
-      const drawY = Math.max(mb.y + 2, y + (h - fontSize) / 2 + fontSize * 0.12)
-
-      page.drawText(rep.text, {
-        x: drawX,
-        y: drawY,
-        size: fontSize,
-        font,
-        color: rgb(0.08, 0.08, 0.1),
+      drawReplacementInVisibleBox({
+        page,
+        vBoxX,
+        vBoxY,
+        vBoxW,
+        vBoxH,
+        viewportW: visW,
+        viewportH: visH,
+        text: rep.text,
+        font: rep.bold ? helveticaBold : helvetica,
+        explicitFontSize: rep.fontSize,
+        align: rep.align,
       })
       editsApplied++
     }
@@ -815,6 +983,28 @@ export async function editPdfFile(input: {
   }
 }
 
+export async function listSavedPdfTemplates(): Promise<string[]> {
+  try {
+    const dir = await ensureDir()
+    const tplDir = path.join(dir, 'templates')
+    const entries = await fs.readdir(tplDir)
+    return entries.filter((f) => f.endsWith('.js')).map((f) => f.replace(/\.js$/, ''))
+  } catch {
+    return []
+  }
+}
+
+export async function readSavedPdfTemplate(name: string): Promise<string | null> {
+  try {
+    const dir = await ensureDir()
+    const safe = name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '')
+    if (!safe) return null
+    return await fs.readFile(path.join(dir, 'templates', `${safe}.js`), 'utf8')
+  } catch {
+    return null
+  }
+}
+
 export async function runCustomPdfScript(input: {
   filename?: string
   script: string
@@ -843,6 +1033,7 @@ export async function runCustomPdfScript(input: {
     uploadedPdfBytes,
     renderLatexToPng,
     renderMermaidToPng,
+    loadSavedTemplate: readSavedPdfTemplate,
     Math,
     JSON,
     Date,
