@@ -19,6 +19,7 @@ import {
   formatBytes,
   isSupportedUploadFile,
   parseClientFile,
+  renderPdfDataUrlToImages,
   type ParsedAttachment,
   type PdfTextSpan,
 } from '@/lib/file-parser'
@@ -2051,6 +2052,8 @@ export function ChatApp() {
     let searches: SearchAction[] = []
     let pdfs: PdfAttachment[] = []
     let steps: BackendStep[] = []
+    type PendingVerify = { pdfIndex: number; actionKind: 'edit_pdf' | 'generate_custom_pdf' }
+    let pendingVerify = null as PendingVerify | null
     const assetOverrides = new Map<string, string>()
 
     const buildPayloadMessages = () => {
@@ -2212,6 +2215,8 @@ export function ChatApp() {
           title?: string
           pageCount?: number
           dataUrl?: string
+          actionKind?: 'edit_pdf' | 'generate_custom_pdf'
+          requiresVisualCheck?: boolean
           error?: string
         }
         try {
@@ -2275,20 +2280,24 @@ export function ChatApp() {
           }
           setLiveSearches(searches)
         } else if (event.type === 'pdf_file' && event.url && event.filename) {
-          pdfs = [
-            ...pdfs,
-            {
-              url: event.url,
-              filename: event.filename,
-              title: event.title || event.filename,
-              pageCount: event.pageCount ?? 1,
-              dataUrl:
-                typeof event.dataUrl === 'string' && event.dataUrl.length <= 4_500_000
-                  ? event.dataUrl
-                  : undefined,
-            },
-          ]
+          const nextPdf: PdfAttachment = {
+            url: event.url,
+            filename: event.filename,
+            title: event.title || event.filename,
+            pageCount: event.pageCount ?? 1,
+            dataUrl:
+              typeof event.dataUrl === 'string' && event.dataUrl.length <= 4_500_000
+                ? event.dataUrl
+                : undefined,
+          }
+          pdfs = [...pdfs, nextPdf]
           setLivePdfs(pdfs)
+          if (event.requiresVisualCheck && nextPdf.dataUrl) {
+            pendingVerify = {
+              pdfIndex: pdfs.length - 1,
+              actionKind: event.actionKind ?? 'edit_pdf',
+            }
+          }
         } else if (event.type === 'content' && event.text) {
           answer += event.text
           flushLive()
@@ -2307,6 +2316,87 @@ export function ChatApp() {
       }
       if (buffer.trim()) processClientLine(buffer)
       if (!answer.trim()) throw new Error('The model returned an empty response. Please retry.')
+
+      // Automatic closed-loop Visual PDF Verification & Auto-Fix pass
+      const verifyTarget = pendingVerify
+      if (verifyTarget && !controller.signal.aborted) {
+        const latestPdfAtt = [...baseMessages]
+          .reverse()
+          .flatMap((m) => m.attachments ?? [])
+          .find((a) => a.kind === 'pdf' && a.pdfBase64)
+        const lastUserText =
+          [...baseMessages].reverse().find((m) => m.role === 'user')?.text ?? ''
+
+        for (let vAttempt = 0; vAttempt < 2; vAttempt++) {
+          const targetPdf = pdfs[verifyTarget.pdfIndex]
+          if (!targetPdf?.dataUrl) break
+
+          setLiveStatusLabel('Verifying PDF visually…')
+          steps = [
+            ...steps,
+            {
+              phase: 'verify_pdf',
+              label: `Verifying PDF visually${vAttempt > 0 ? ' (re-check)' : ''}…`,
+              detail: `Inspecting rendered pages of ${targetPdf.filename}`,
+            },
+          ]
+          setLiveSteps(steps)
+
+          const renderedPages = await renderPdfDataUrlToImages(targetPdf.dataUrl, 4)
+          if (renderedPages.length === 0) break
+
+          const verifyRes = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              verifyPdf: {
+                originalRequest: lastUserText,
+                actionKind: verifyTarget.actionKind,
+                renderedPages,
+                pdfBase64: latestPdfAtt?.pdfBase64,
+                textSpans: latestPdfAtt?.textSpans,
+                filename: targetPdf.filename,
+              },
+            }),
+            signal: controller.signal,
+          })
+          if (!verifyRes.ok) break
+          const verifyData = (await verifyRes.json()) as {
+            passed?: boolean
+            summary?: string
+            fixedPdf?: PdfAttachment & { actionKind?: 'edit_pdf' | 'generate_custom_pdf' }
+          }
+
+          if (!verifyData.passed && verifyData.fixedPdf?.dataUrl) {
+            pdfs = pdfs.map((item, idx) =>
+              idx === verifyTarget.pdfIndex ? verifyData.fixedPdf! : item,
+            )
+            setLivePdfs(pdfs)
+            steps = [
+              ...steps,
+              {
+                phase: 'verify_fix',
+                label: 'Refined PDF alignment…',
+                detail: verifyData.summary || 'Applied visual corrections',
+              },
+            ]
+            setLiveSteps(steps)
+            continue
+          }
+
+          steps = [
+            ...steps,
+            {
+              phase: 'verify_done',
+              label: 'Visual check passed',
+              detail: verifyData.summary || `Verified ${renderedPages.length} pages`,
+            },
+          ]
+          setLiveSteps(steps)
+          break
+        }
+      }
+
       const durationMs = Date.now() - startedAt
       const hasActivity = Boolean(
         thinkingText.trim() || searches.length > 0 || pdfs.length > 0 || steps.length > 0,

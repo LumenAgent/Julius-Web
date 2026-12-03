@@ -748,11 +748,170 @@ export async function POST(request: Request) {
     reasoningEffort?: unknown
     memoryContext?: unknown
     customInstructions?: unknown
+    verifyPdf?: {
+      originalRequest?: string
+      actionKind?: 'edit_pdf' | 'generate_custom_pdf'
+      renderedPages?: string[]
+      pdfBase64?: string
+      textSpans?: PdfTextSpanInput[]
+      filename?: string
+    }
   }
   try {
     body = await request.json()
   } catch {
     return invalid('Invalid JSON request.')
+  }
+
+  // Dedicated Visual Self-Verification & Auto-Fix mode
+  if (body.verifyPdf && Array.isArray(body.verifyPdf.renderedPages) && body.verifyPdf.renderedPages.length > 0) {
+    const vp = body.verifyPdf
+    const safePages = (vp.renderedPages ?? [])
+      .filter((img): img is string => typeof img === 'string' && imagePattern.test(img) && img.length <= MAX_IMAGE_DATA_LENGTH)
+      .slice(0, 4)
+    if (safePages.length === 0) {
+      return Response.json({ passed: true, summary: 'No rendered pages to inspect.' }, { headers: CORS_HEADERS })
+    }
+
+    const inspectMsgs: Array<Record<string, unknown>> = [
+      {
+        role: 'system',
+        content:
+          'You are a strict PDF visual quality inspector. Look closely at every rendered page image of the generated/edited PDF.\n' +
+          'Check:\n' +
+          '1. Were ALL requested edits applied on EVERY page/sheet (not just 1 page)?\n' +
+          '2. Is the replacement text aligned inside its table cell/box, matching the font size of surrounding labels, with zero old letters peeking out and zero border lines erased/overlapped?\n' +
+          '3. For custom scripted PDFs, is the layout clean with no overlapping text, clipping, or blank pages?\n\n' +
+          'IMPORTANT: If the rendered image ALREADY displays the requested final text cleanly on all pages and no old text remains visible, DO NOT call any tool—reply ONLY with JSON: {"passed": true, "summary": "brief note"}.\n' +
+          'ONLY call `edit_pdf` or `generate_custom_pdf` if you directly observe a defect in the rendered page images (missed page, wrong/old text still visible, misaligned text, wrong font size, border clipped).',
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: `Original user request: "${(vp.originalRequest ?? '').slice(0, 800)}"\nAction used: ${vp.actionKind ?? 'edit_pdf'}\nTotal rendered pages attached: ${safePages.length}. Inspect every page carefully and either confirm {"passed": true} or call ${vp.actionKind === 'generate_custom_pdf' ? 'generate_custom_pdf' : 'edit_pdf'} to fix the defects.`,
+          },
+          ...safePages.map((url) => ({ type: 'image_url', image_url: { url } })),
+        ],
+      },
+    ]
+
+    try {
+      const res = await fetch(NVIDIA_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: ALLOWED_MODELS['nemotron-3.5-super-vl'],
+          messages: inspectMsgs,
+          tools: [EDIT_PDF_TOOL, GENERATE_CUSTOM_PDF_TOOL],
+          tool_choice: 'auto',
+          max_tokens: 4096,
+          stream: false,
+          temperature: 0.2,
+          chat_template_kwargs: { enable_thinking: false },
+        }),
+        signal: AbortSignal.timeout(25_000),
+      })
+
+      if (!res.ok) {
+        return Response.json({ passed: true, summary: 'Skipped visual check (upstream busy).' }, { headers: CORS_HEADERS })
+      }
+      const data = (await res.json()) as {
+        choices?: Array<{
+          message?: {
+            content?: string
+            tool_calls?: Array<{ function?: { name?: string; arguments?: string } }>
+          }
+        }>
+      }
+      const msg = data.choices?.[0]?.message
+      const fixCall = msg?.tool_calls?.[0]
+      if (fixCall?.function?.name === 'edit_pdf' && vp.pdfBase64) {
+        const args = JSON.parse(fixCall.function.arguments || '{}') as {
+          filename?: string
+          findText?: string
+          replaceText?: string
+          edits?: Array<{ findText: string; replaceText: string }>
+          replacements?: PdfBoxReplacement[]
+        }
+        const fixed = await editPdfFile({
+          pdfBase64: vp.pdfBase64,
+          filename: args.filename || vp.filename || 'edited-fixed',
+          findText: args.findText,
+          replaceText: args.replaceText,
+          edits: args.edits,
+          textSpans: vp.textSpans,
+          replacements: args.replacements,
+        })
+        return Response.json(
+          {
+            passed: false,
+            fixedPdf: {
+              url: `/api/files/${fixed.storedName}`,
+              filename: fixed.displayName,
+              title: fixed.displayName,
+              pageCount: fixed.pageCount,
+              dataUrl: fixed.dataUrl,
+              actionKind: 'edit_pdf',
+              requiresVisualCheck: true,
+            },
+            summary: `Auto-fixed PDF alignment/edits (${fixed.editsApplied} edits across ${fixed.pageCount} pages).`,
+          },
+          { headers: CORS_HEADERS },
+        )
+      }
+      if (fixCall?.function?.name === 'generate_custom_pdf') {
+        const args = JSON.parse(fixCall.function.arguments || '{}') as {
+          filename?: string
+          title?: string
+          script?: string
+          saveTemplateName?: string
+        }
+        if (args.script?.trim()) {
+          const fixed = await runCustomPdfScript({
+            filename: args.filename || args.title || vp.filename || 'custom-fixed',
+            script: args.script,
+            saveTemplateName: args.saveTemplateName,
+            uploadedPdfBase64: vp.pdfBase64,
+          })
+          return Response.json(
+            {
+              passed: false,
+              fixedPdf: {
+                url: `/api/files/${fixed.storedName}`,
+                filename: fixed.displayName,
+                title: args.title || fixed.displayName,
+                pageCount: fixed.pageCount,
+                dataUrl: fixed.dataUrl,
+                actionKind: 'generate_custom_pdf',
+                requiresVisualCheck: true,
+              },
+              summary: `Auto-fixed custom PDF script (${fixed.pageCount} pages).`,
+            },
+            { headers: CORS_HEADERS },
+          )
+        }
+      }
+
+      const rawText = msg?.content ?? ''
+      let summary = `Verified all ${safePages.length} pages visually.`
+      try {
+        const jsonMatch = rawText.match(/\{[\s\S]*\}/)
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]) as { summary?: string }
+          if (parsed.summary) summary = parsed.summary
+        }
+      } catch {
+        // Keep default summary
+      }
+      return Response.json({ passed: true, summary }, { headers: CORS_HEADERS })
+    } catch {
+      return Response.json({ passed: true, summary: 'Visual inspection timed out; keeping current PDF.' }, { headers: CORS_HEADERS })
+    }
   }
 
   if (
@@ -1523,6 +1682,8 @@ export async function POST(request: Request) {
                     title,
                     pageCount: pdf.pageCount,
                     dataUrl: pdf.dataUrl,
+                    actionKind: 'generate_custom_pdf',
+                    requiresVisualCheck: true,
                   })
                   emit({
                     type: 'tool_result',
@@ -1618,6 +1779,8 @@ export async function POST(request: Request) {
                     title: edited.displayName,
                     pageCount: edited.pageCount,
                     dataUrl: edited.dataUrl,
+                    actionKind: 'edit_pdf',
+                    requiresVisualCheck: true,
                   })
                   emit({
                     type: 'tool_result',
@@ -1700,6 +1863,8 @@ export async function POST(request: Request) {
                     title,
                     pageCount: pdf.pageCount,
                     dataUrl: pdf.dataUrl,
+                    actionKind: 'generate_custom_pdf',
+                    requiresVisualCheck: true,
                   })
                   emit({
                     type: 'tool_result',

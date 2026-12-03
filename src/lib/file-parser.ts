@@ -303,6 +303,43 @@ async function parsePdfFile(
   }
 }
 
+export async function renderPdfDataUrlToImages(
+  pdfDataUrl: string,
+  maxPages = 4,
+): Promise<string[]> {
+  try {
+    const base64 = pdfDataUrl.replace(/^data:application\/pdf;base64,/, '')
+    const binary = atob(base64)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    const pdfjs = await import('pdfjs-dist')
+    pdfjs.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs'
+    const pdf = await pdfjs.getDocument({ data: bytes }).promise
+    const count = Math.min(pdf.numPages, maxPages)
+    const images: string[] = []
+    for (let p = 1; p <= count; p++) {
+      const page = await pdf.getPage(p)
+      const baseVp = page.getViewport({ scale: 1 })
+      const scale = Math.min(2.0, 1200 / Math.max(baseVp.width, baseVp.height))
+      const vp = page.getViewport({ scale })
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.max(1, Math.round(vp.width))
+      canvas.height = Math.max(1, Math.round(vp.height))
+      const ctx = canvas.getContext('2d')
+      if (ctx) {
+        await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise
+        const jpg = canvas.toDataURL('image/jpeg', 0.8)
+        if (jpg.length <= 900_000) images.push(jpg)
+      }
+    }
+    return images
+  } catch {
+    return []
+  }
+}
+
 async function parseDocxFile(
   file: File,
   onProgress?: (status: string) => void,
