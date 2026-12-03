@@ -2070,8 +2070,18 @@ export function ChatApp() {
           truncated?: boolean
         }>
       }
+      // Find the most recent PDF attachment across the conversation so follow-up edit turns still have its bytes
+      let latestPdfMsgIdx = -1
+      for (let i = baseMessages.length - 1; i >= 0; i--) {
+        if (baseMessages[i].attachments?.some((a) => a.kind === 'pdf' && a.pdfBase64)) {
+          latestPdfMsgIdx = i
+          break
+        }
+      }
+
       const mapped: PayloadMsg[] = baseMessages.map((msg, idx) => {
         const isLatest = idx === baseMessages.length - 1
+        const includePdfBytes = idx === latestPdfMsgIdx
         const msgImages: string[] = []
         if (msg.imageDataUrl) msgImages.push(msg.imageDataUrl)
         if (msg.attachments) {
@@ -2094,8 +2104,8 @@ export function ChatApp() {
             pageCount: att.pageCount,
             sizeBytes: att.sizeBytes,
             textContent: att.textContent!,
-            ...(isLatest && att.pdfBase64 ? { pdfBase64: att.pdfBase64 } : {}),
-            ...(isLatest && att.textSpans ? { textSpans: att.textSpans } : {}),
+            ...(includePdfBytes && att.pdfBase64 ? { pdfBase64: att.pdfBase64 } : {}),
+            ...(includePdfBytes && att.textSpans ? { textSpans: att.textSpans } : {}),
             truncated: att.truncated,
           }))
 
@@ -2273,7 +2283,7 @@ export function ChatApp() {
               title: event.title || event.filename,
               pageCount: event.pageCount ?? 1,
               dataUrl:
-                typeof event.dataUrl === 'string' && event.dataUrl.length <= 1_400_000
+                typeof event.dataUrl === 'string' && event.dataUrl.length <= 4_500_000
                   ? event.dataUrl
                   : undefined,
             },

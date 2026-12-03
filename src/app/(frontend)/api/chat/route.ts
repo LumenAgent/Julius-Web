@@ -205,11 +205,23 @@ const EDIT_PDF_TOOL = {
         findText: {
           type: 'string',
           description:
-            'Exact text to find and replace when the PDF has selectable text spans (case-insensitive).',
+            'Exact text to find and replace across pages (case-insensitive, supports multi-word phrases).',
         },
         replaceText: {
           type: 'string',
           description: 'Replacement text for findText.',
+        },
+        edits: {
+          type: 'array',
+          description: 'Multiple find/replace pairs to apply in one call (e.g. name and roll number).',
+          items: {
+            type: 'object',
+            properties: {
+              findText: { type: 'string' },
+              replaceText: { type: 'string' },
+            },
+            required: ['findText', 'replaceText'],
+          },
         },
         replacements: {
           type: 'array',
@@ -766,7 +778,7 @@ export async function POST(request: Request) {
             ? d.pdfBase64
             : undefined
         const textSpans = Array.isArray(d.textSpans)
-          ? (d.textSpans.slice(0, 1500) as PdfTextSpanInput[])
+          ? (d.textSpans.slice(0, 2500) as PdfTextSpanInput[])
           : undefined
         parsedDocs.push({
           name: d.name.slice(0, 160),
@@ -967,8 +979,8 @@ export async function POST(request: Request) {
           const isSlowThirdParty =
             modelId === 'mistralai/mistral-large-4-1t-a52b' ||
             modelId === 'moonshotai/kimi-k3.1-pro'
-          const connectTimeoutMs = Math.min(budget, isSlowThirdParty ? 14_000 : 24_000)
-          const streamTimeoutMs = Math.min(budget, forceNoThinking ? 22_000 : 34_000)
+          const connectTimeoutMs = Math.min(budget, isSlowThirdParty ? 12_000 : 18_000)
+          const streamTimeoutMs = Math.min(budget, forceNoThinking ? 20_000 : 28_000)
 
           const attemptAbort = new AbortController()
           let gotFirstDelta = false
@@ -1505,6 +1517,7 @@ export async function POST(request: Request) {
                   filename?: string
                   findText?: string
                   replaceText?: string
+                  edits?: Array<{ findText: string; replaceText: string }>
                   replacements?: PdfBoxReplacement[]
                 } = {}
                 try {
@@ -1520,6 +1533,7 @@ export async function POST(request: Request) {
                     filename: args.filename || latestPdfDoc.name.replace(/\.pdf$/i, '-edited'),
                     findText: args.findText,
                     replaceText: args.replaceText,
+                    edits: args.edits,
                     textSpans: latestPdfDoc.textSpans,
                     replacements: args.replacements,
                   })
@@ -1666,7 +1680,7 @@ export async function POST(request: Request) {
           }
 
           // Guaranteed final fast synthesis if no visible content was emitted yet
-          if (!emittedAnyContent && remainingMs() >= 4_500) {
+          if (!emittedAnyContent && remainingMs() >= 2_500) {
             emitStatus(
               'finalizing',
               'Finalizing response…',
@@ -1685,7 +1699,7 @@ export async function POST(request: Request) {
             })
           }
 
-          // Deterministic safety net if tools produced artifacts but upstream still emitted 0 text
+          // Deterministic safety net if tools produced artifacts or if upstream returned empty
           if (!emittedAnyContent) {
             const fallbackBlocks: string[] = []
             if (createdPdfs.length > 0) {
@@ -1707,6 +1721,11 @@ export async function POST(request: Request) {
               emit({
                 type: 'content',
                 text: `Completed web search for ${completedSearches.map((s) => `"${s.query}"`).join(', ')}. Review the sources in the activity panel above, or retry for a full summary.`,
+              })
+            } else {
+              emit({
+                type: 'error',
+                error: 'Upstream model timed out before producing text. Please try again or switch Thinking effort to Off.',
               })
             }
           }

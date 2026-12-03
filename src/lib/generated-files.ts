@@ -591,6 +591,7 @@ export async function editPdfFile(input: {
   filename?: string
   findText?: string
   replaceText?: string
+  edits?: Array<{ findText: string; replaceText: string }>
   textSpans?: PdfTextSpanInput[]
   replacements?: PdfBoxReplacement[]
 }): Promise<{
@@ -609,53 +610,138 @@ export async function editPdfFile(input: {
 
   let editsApplied = 0
 
-  // 1. Exact text-span matching (for vector/selectable-text PDFs)
-  const query = (input.findText ?? '').trim().toLowerCase()
-  if (query && input.replaceText !== undefined && input.textSpans && input.textSpans.length > 0) {
-    for (const span of input.textSpans) {
-      if (!span.str.toLowerCase().includes(query)) continue
-      const pageIdx = span.page - 1
-      const page = pages[pageIdx]
+  const findReplacePairs: Array<{ findText: string; replaceText: string }> = [
+    ...(input.edits ?? []),
+    ...(input.findText && input.replaceText !== undefined
+      ? [{ findText: input.findText, replaceText: input.replaceText }]
+      : []),
+  ].filter((p) => p.findText.trim().length > 0)
+
+  // 1. Exact single-span and contiguous multi-word span matching
+  if (findReplacePairs.length > 0 && input.textSpans && input.textSpans.length > 0) {
+    const spansByPage = new Map<number, PdfTextSpanInput[]>()
+    for (const sp of input.textSpans) {
+      const list = spansByPage.get(sp.page) ?? []
+      list.push(sp)
+      spansByPage.set(sp.page, list)
+    }
+
+    for (const [pageNum, pageSpans] of spansByPage.entries()) {
+      const page = pages[pageNum - 1]
       if (!page) continue
+      const mb = page.getMediaBox()
 
-      const { width: actualW, height: actualH } = page.getSize()
-      const sx = span.pageWidth > 0 ? actualW / span.pageWidth : 1
-      const sy = span.pageHeight > 0 ? actualH / span.pageHeight : 1
-
-      const boxX = span.x * sx
-      const boxY = span.y * sy
-      const boxW = span.width * sx
-      const boxH = span.height * sy
-
-      const padX = 2
-      const padY = 2
-      page.drawRectangle({
-        x: Math.max(0, boxX - padX),
-        y: Math.max(0, boxY - padY),
-        width: boxW + padX * 2,
-        height: boxH + padY * 2,
-        color: rgb(1, 1, 1),
+      // Sort top-to-bottom, left-to-right
+      const sorted = [...pageSpans].sort((a, b) => {
+        if (Math.abs(a.y - b.y) > Math.max(a.height, b.height) * 0.6) return b.y - a.y
+        return a.x - b.x
       })
 
-      const replacedStr = span.str.replace(
-        new RegExp(input.findText!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'),
-        input.replaceText,
-      )
-      const fontSize = Math.max(7, Math.min(28, boxH * 0.92))
-      const textWidth = helvetica.widthOfTextAtSize(replacedStr, fontSize)
-      const drawX = boxW > textWidth ? boxX + (boxW - textWidth) / 2 : boxX
-      page.drawText(replacedStr, {
-        x: drawX,
-        y: boxY + boxH * 0.15,
-        size: fontSize,
-        font: helvetica,
-        color: rgb(0.08, 0.08, 0.1),
-      })
-      editsApplied++
+      for (const pair of findReplacePairs) {
+        const needleNorm = pair.findText.trim().toLowerCase().replace(/\s+/g, ' ')
+        const usedIndices = new Set<number>()
+
+        for (let i = 0; i < sorted.length; i++) {
+          if (usedIndices.has(i)) continue
+          const startSpan = sorted[i]
+          const sx = startSpan.pageWidth > 0 ? mb.width / startSpan.pageWidth : 1
+          const sy = startSpan.pageHeight > 0 ? mb.height / startSpan.pageHeight : 1
+
+          // Check single-span match first
+          if (startSpan.str.toLowerCase().includes(needleNorm)) {
+            const boxX = mb.x + startSpan.x * sx
+            const boxY = mb.y + startSpan.y * sy
+            const boxW = startSpan.width * sx
+            const boxH = startSpan.height * sy
+            page.drawRectangle({
+              x: Math.max(mb.x, boxX - 2),
+              y: Math.max(mb.y, boxY - 2),
+              width: boxW + 4,
+              height: boxH + 4,
+              color: rgb(1, 1, 1),
+            })
+            const replacedStr = startSpan.str.replace(
+              new RegExp(pair.findText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'),
+              pair.replaceText,
+            )
+            let fontSize = Math.max(7, Math.min(24, boxH * 0.9))
+            let textW = helvetica.widthOfTextAtSize(replacedStr, fontSize)
+            while (textW > boxW + 10 && fontSize > 6) {
+              fontSize -= 0.5
+              textW = helvetica.widthOfTextAtSize(replacedStr, fontSize)
+            }
+            const drawX = boxW > textW ? boxX + (boxW - textW) / 2 : boxX
+            page.drawText(replacedStr, {
+              x: drawX,
+              y: boxY + boxH * 0.15,
+              size: fontSize,
+              font: helvetica,
+              color: rgb(0.08, 0.08, 0.1),
+            })
+            usedIndices.add(i)
+            editsApplied++
+            continue
+          }
+
+          // Check contiguous multi-word span match on same horizontal line (e.g. "DAVID" + "JULIUS")
+          let combined = startSpan.str.trim()
+          let minX = startSpan.x
+          let maxX = startSpan.x + startSpan.width
+          let minY = startSpan.y
+          let maxY = startSpan.y + startSpan.height
+          const matchedIndices = [i]
+
+          for (let j = i + 1; j < Math.min(sorted.length, i + 8); j++) {
+            if (usedIndices.has(j)) break
+            const nextSpan = sorted[j]
+            if (Math.abs(nextSpan.y - startSpan.y) > Math.max(startSpan.height, nextSpan.height) * 0.9) {
+              break
+            }
+            combined = `${combined} ${nextSpan.str.trim()}`.replace(/\s+/g, ' ')
+            minX = Math.min(minX, nextSpan.x)
+            maxX = Math.max(maxX, nextSpan.x + nextSpan.width)
+            minY = Math.min(minY, nextSpan.y)
+            maxY = Math.max(maxY, nextSpan.y + nextSpan.height)
+            matchedIndices.push(j)
+
+            if (combined.toLowerCase().includes(needleNorm)) {
+              const boxX = mb.x + minX * sx
+              const boxY = mb.y + minY * sy
+              const boxW = (maxX - minX) * sx
+              const boxH = (maxY - minY) * sy
+              page.drawRectangle({
+                x: Math.max(mb.x, boxX - 3),
+                y: Math.max(mb.y, boxY - 2),
+                width: boxW + 6,
+                height: boxH + 4,
+                color: rgb(1, 1, 1),
+              })
+              let fontSize = Math.max(7, Math.min(24, boxH * 0.9))
+              let textW = helvetica.widthOfTextAtSize(pair.replaceText, fontSize)
+              while (textW > boxW + 12 && fontSize > 6) {
+                fontSize -= 0.5
+                textW = helvetica.widthOfTextAtSize(pair.replaceText, fontSize)
+              }
+              const drawX = boxW > textW ? boxX + (boxW - textW) / 2 : boxX
+              page.drawText(pair.replaceText, {
+                x: drawX,
+                y: boxY + boxH * 0.15,
+                size: fontSize,
+                font: helvetica,
+                color: rgb(0.08, 0.08, 0.1),
+              })
+              for (const idx of matchedIndices) usedIndices.add(idx)
+              editsApplied++
+              break
+            }
+            if (combined.length > needleNorm.length + 20) break
+          }
+        }
+      }
     }
   }
 
-  // 2. Coordinate box replacements (works for scanned/image PDFs and explicit regions)
+  // 2. Coordinate box replacements (works for explicit regions)
   for (const rep of input.replacements ?? []) {
     const targetPages =
       typeof rep.page === 'number' && rep.page >= 1 && rep.page <= pages.length
@@ -663,15 +749,18 @@ export async function editPdfFile(input: {
         : pages
 
     for (const page of targetPages) {
-      const { width: pageW, height: pageH } = page.getSize()
-      const x = (Math.max(0, Math.min(100, rep.xPercent)) / 100) * pageW
-      const w = (Math.max(1, Math.min(100, rep.widthPercent)) / 100) * pageW
-      const h = (Math.max(1, Math.min(100, rep.heightPercent)) / 100) * pageH
-      const y = pageH * (1 - (Math.max(0, Math.min(100, rep.yPercent)) + Math.max(1, rep.heightPercent)) / 100)
+      const mb = page.getMediaBox()
+      const x = mb.x + (Math.max(0, Math.min(100, rep.xPercent)) / 100) * mb.width
+      const w = (Math.max(1, Math.min(100, rep.widthPercent)) / 100) * mb.width
+      const h = (Math.max(1, Math.min(100, rep.heightPercent)) / 100) * mb.height
+      const y =
+        mb.y +
+        mb.height *
+          (1 - (Math.max(0, Math.min(100, rep.yPercent)) + Math.max(1, rep.heightPercent)) / 100)
 
       page.drawRectangle({
         x,
-        y: Math.max(0, y),
+        y: Math.max(mb.y, y),
         width: w,
         height: h,
         color: rgb(1, 1, 1),
@@ -685,7 +774,7 @@ export async function editPdfFile(input: {
         textW = font.widthOfTextAtSize(rep.text, fontSize)
       }
       const drawX = rep.align === 'left' ? x + 4 : x + Math.max(2, (w - textW) / 2)
-      const drawY = Math.max(2, y + (h - fontSize) / 2 + fontSize * 0.12)
+      const drawY = Math.max(mb.y + 2, y + (h - fontSize) / 2 + fontSize * 0.12)
 
       page.drawText(rep.text, {
         x: drawX,
@@ -700,7 +789,7 @@ export async function editPdfFile(input: {
 
   if (editsApplied === 0) {
     throw new Error(
-      'No matching text or target region was edited. Provide valid findText or explicit percentage box replacements.',
+      'No matching text or target region was edited. Provide valid findText/edits or explicit percentage box replacements.',
     )
   }
 

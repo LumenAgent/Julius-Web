@@ -192,15 +192,22 @@ async function parsePdfFile(
   const avgCharsPerPage = pageCount > 0 ? combinedText.length / pageCount : 0
   let scannedPageImages: string[] | undefined
 
-  // If the PDF appears scanned or image-based (very little extractable text), render key pages
+  // If the PDF appears scanned or image-based (very little extractable text), render key pages + run OCR for exact word coordinates
   if (avgCharsPerPage < 50 && pageCount > 0) {
-    const pagesToRender = Math.min(pageCount, MAX_SCANNED_PAGES)
+    const pagesToRender = Math.min(pageCount, 4)
     scannedPageImages = []
+    const ocrCanvases: Array<{
+      page: number
+      canvas: HTMLCanvasElement
+      pageWidth: number
+      pageHeight: number
+    }> = []
+
     for (let p = 1; p <= pagesToRender; p++) {
       onProgress?.(`Rendering scanned page ${p}/${pagesToRender}…`)
       const page = await pdf.getPage(p)
       const baseViewport = page.getViewport({ scale: 1 })
-      const scale = Math.min(1.8, 1200 / Math.max(baseViewport.width, baseViewport.height))
+      const scale = Math.min(2.0, 1400 / Math.max(baseViewport.width, baseViewport.height))
       const viewport = page.getViewport({ scale })
       const canvas = document.createElement('canvas')
       canvas.width = Math.max(1, Math.round(viewport.width))
@@ -208,13 +215,64 @@ async function parsePdfFile(
       const ctx = canvas.getContext('2d')
       if (ctx) {
         await page.render({ canvas, canvasContext: ctx, viewport }).promise
-        const jpegUrl = canvas.toDataURL('image/jpeg', 0.78)
+        ocrCanvases.push({
+          page: p,
+          canvas,
+          pageWidth: baseViewport.width,
+          pageHeight: baseViewport.height,
+        })
+        const jpegUrl = canvas.toDataURL('image/jpeg', 0.8)
         if (jpegUrl.length <= 950_000) {
           scannedPageImages.push(jpegUrl)
         }
       }
     }
+
+    if (ocrCanvases.length > 0) {
+      try {
+        const { createWorker } = await import('tesseract.js')
+        const worker = await createWorker('eng')
+        try {
+          for (const item of ocrCanvases) {
+            onProgress?.(`Running OCR on page ${item.page}/${ocrCanvases.length}…`)
+            const { data } = await worker.recognize(item.canvas, {}, { blocks: true })
+            const pageOcrText = (data.text || '').replace(/\s+/g, ' ').trim()
+            if (pageOcrText) {
+              pageTexts.push(`[Page ${item.page} (OCR)]\n${pageOcrText}`)
+            }
+            const words =
+              data.blocks?.flatMap((b) =>
+                b.paragraphs.flatMap((par) => par.lines.flatMap((ln) => ln.words)),
+              ) ?? []
+            for (const w of words) {
+              if (!w.text?.trim() || textSpans.length >= 2500) continue
+              const { x0, y0, x1, y1 } = w.bbox
+              const pdfX = (x0 / item.canvas.width) * item.pageWidth
+              const pdfW = ((x1 - x0) / item.canvas.width) * item.pageWidth
+              const pdfH = ((y1 - y0) / item.canvas.height) * item.pageHeight
+              const pdfY = item.pageHeight * (1 - y1 / item.canvas.height)
+              textSpans.push({
+                page: item.page,
+                str: w.text.trim(),
+                x: pdfX,
+                y: pdfY,
+                width: Math.max(4, pdfW),
+                height: Math.max(6, pdfH),
+                pageWidth: item.pageWidth,
+                pageHeight: item.pageHeight,
+              })
+            }
+          }
+        } finally {
+          await worker.terminate()
+        }
+      } catch {
+        // If OCR fails offline, vision page captures still remain attached
+      }
+    }
   }
+
+  const finalCombinedText = pageTexts.join('\n\n')
 
   return {
     id: makeId(),
@@ -226,7 +284,7 @@ async function parsePdfFile(
     pdfBase64,
     textSpans: textSpans.length > 0 ? textSpans : undefined,
     textContent:
-      combinedText ||
+      finalCombinedText ||
       `[Scanned PDF: ${file.name}, ${pageCount} pages. Visual page captures attached for inspection.]`,
     scannedPageImages: scannedPageImages?.length ? scannedPageImages : undefined,
     truncated,
