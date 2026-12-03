@@ -574,21 +574,49 @@ function ArtifactBlock({ code, lang }: { code: string; lang: string }) {
   )
 }
 
-function ImageCard({ src, alt }: { src: string; alt: string }) {
+function ImageCard({
+  src,
+  alt,
+  onOpenImage,
+}: {
+  src: string
+  alt: string
+  onOpenImage?: (src: string, alt: string) => void
+}) {
   const [failed, setFailed] = useState(false)
   if (failed) return null
   const downloadHref = src.includes('/api/files/') && !src.includes('?') ? `${src}?download=1` : src
   return (
     <figure className="my-3 max-w-md overflow-hidden rounded-2xl border border-graphite/70 bg-slate">
-      <a href={src} target="_blank" rel="noreferrer" className="block">
-        <img
-          src={src}
-          alt={alt}
-          loading="lazy"
-          onError={() => setFailed(true)}
-          className="max-h-80 w-full object-cover"
-        />
-      </a>
+      {onOpenImage ? (
+        <button
+          type="button"
+          onClick={() => onOpenImage(src, alt || 'Image')}
+          className="group relative block w-full text-left"
+          aria-label={`Open ${alt || 'image'}`}
+        >
+          <img
+            src={src}
+            alt={alt}
+            loading="lazy"
+            onError={() => setFailed(true)}
+            className="max-h-80 w-full object-cover transition duration-200 group-hover:brightness-95"
+          />
+          <span className="pointer-events-none absolute right-2.5 top-2.5 rounded-md bg-black/65 px-2 py-0.5 text-[11px] font-medium text-white opacity-0 transition group-hover:opacity-100">
+            Open
+          </span>
+        </button>
+      ) : (
+        <a href={src} target="_blank" rel="noreferrer" className="block">
+          <img
+            src={src}
+            alt={alt}
+            loading="lazy"
+            onError={() => setFailed(true)}
+            className="max-h-80 w-full object-cover"
+          />
+        </a>
+      )}
       <figcaption className="flex items-center justify-between gap-2 border-t border-graphite/50 px-3 py-2 text-xs text-titanium">
         <span className="truncate">{alt || 'Image'}</span>
         <a
@@ -679,7 +707,13 @@ function renderInline(text: string): ReactNode[] {
   return parts
 }
 
-function MarkdownSegment({ text }: { text: string }) {
+function MarkdownSegment({
+  text,
+  onOpenImage,
+}: {
+  text: string
+  onOpenImage?: (src: string, alt: string) => void
+}) {
   // Pre-extract multi-line $$...$$ and \[...\] display math blocks before line splitting
   const chunks = text.split(/(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])/g)
   if (chunks.length > 1) {
@@ -693,7 +727,7 @@ function MarkdownSegment({ text }: { text: string }) {
           ) {
             return <MathBlock key={idx} expr={chunk.slice(2, -2)} />
           }
-          return <MarkdownSegment key={idx} text={chunk} />
+          return <MarkdownSegment key={idx} text={chunk} onOpenImage={onOpenImage} />
         })}
       </div>
     )
@@ -737,7 +771,9 @@ function MarkdownSegment({ text }: { text: string }) {
       /^!\[([^\]]*)\]\(\s*((?:https?:\/\/|\/api\/files\/|blob:|data:image\/)[^)\s]+)\s*\)$/,
     )
     if (imgMatch) {
-      elements.push(<ImageCard key={key++} alt={imgMatch[1]} src={imgMatch[2]} />)
+      elements.push(
+        <ImageCard key={key++} alt={imgMatch[1]} src={imgMatch[2]} onOpenImage={onOpenImage} />,
+      )
       i++
       continue
     }
@@ -878,13 +914,21 @@ function MarkdownSegment({ text }: { text: string }) {
   return <div className="space-y-2.5 text-[15px] text-alabaster/95">{elements}</div>
 }
 
-export function RichMessage({ text }: { text: string }) {
+export function RichMessage({
+  text,
+  onOpenImage,
+}: {
+  text: string
+  onOpenImage?: (src: string, alt: string) => void
+}) {
   const blocks = text.split(/```/)
   return (
     <div className="space-y-3">
       {blocks.map((block, index) => {
         if (index % 2 === 0) {
-          return block.trim() ? <MarkdownSegment key={index} text={block} /> : null
+          return block.trim() ? (
+            <MarkdownSegment key={index} text={block} onOpenImage={onOpenImage} />
+          ) : null
         }
         const firstNewline = block.indexOf('\n')
         const lang = (firstNewline >= 0 ? block.slice(0, firstNewline) : '').trim().toLowerCase()

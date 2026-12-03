@@ -30,15 +30,39 @@ const ALLOWED_MODELS = {
   'nemotron-3-nano-omni': 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
 } as const
 
+const MODEL_DISPLAY_NAMES: Record<string, string> = {
+  'nvidia/nemotron-3.5-lightning-30b-a3b': 'Nemotron 3.5 Lightning',
+  'mistralai/mistral-large-4-1t-a52b': 'Mistral Large 4',
+  'nvidia/nemotron-3.5-super-vl-120b-a12b': 'Nemotron 3.5 Super VL',
+  'moonshotai/kimi-k3.1-pro': 'Kimi K3.1 Pro',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning': 'Nemotron 3 Nano Omni',
+  'nvidia/nemotron-3.5-bolt-e4b': 'Nemotron 3.5 Bolt',
+}
+
 const MAX_MESSAGES = 24
-const MAX_TOTAL_TEXT = 40_000
-const MAX_IMAGE_DATA_LENGTH = 11_000_000
-const MAX_TOOL_ROUNDS = 3
+const MAX_TOTAL_TEXT = 280_000
+const MAX_DOC_TEXT = 180_000
+const MAX_DOCS_PER_MSG = 4
+const MAX_IMAGES_PER_MSG = 4
+const MAX_IMAGE_DATA_LENGTH = 3_600_000
+const MAX_TOOL_ROUNDS = 4
+const TOTAL_BUDGET_MS = 51_000
+
+type IncomingDocument = {
+  name: string
+  kind: 'pdf' | 'document'
+  pageCount?: number
+  sizeBytes?: number
+  textContent: string
+  truncated?: boolean
+}
 
 type IncomingMessage = {
   role: 'user' | 'assistant'
   text: string
   imageDataUrl?: string
+  imageDataUrls?: string[]
+  documents?: IncomingDocument[]
 }
 
 type SearchResult = {
@@ -110,7 +134,8 @@ const CREATE_DIAGRAM_TOOL = {
         },
         mermaid: {
           type: 'string',
-          description: 'Valid Mermaid flowchart/diagram syntax (e.g. flowchart TD\\n  A[Start] --> B[End]).',
+          description:
+            'Valid Mermaid flowchart/diagram syntax (e.g. flowchart TD\\n  A[Start] --> B[End]).',
         },
       },
       required: ['title', 'mermaid'],
@@ -157,6 +182,8 @@ const CREATE_PDF_TOOL = {
   },
 }
 
+const ALL_TOOLS = [WEB_SEARCH_TOOL, GENERATE_IMAGE_TOOL, CREATE_DIAGRAM_TOOL, CREATE_PDF_TOOL]
+
 function parsePdfToolArgs(raw: string): {
   filename?: string
   title?: string
@@ -181,12 +208,10 @@ function parsePdfToolArgs(raw: string): {
   try {
     return tryParse(raw || '{}')
   } catch {
-    // Repair unescaped LaTeX backslashes inside JSON strings (e.g. \frac, \sqrt, \alpha)
     try {
       const repaired = raw.replace(/\\(?!["\\/bfnrtu])/g, '\\\\')
       return tryParse(repaired)
     } catch {
-      // Extract fields from truncated/malformed JSON
       const titleMatch = raw.match(/"title"\s*:\s*"((?:\\.|[^"\\])*)"/)
       const subMatch = raw.match(/"subtitle"\s*:\s*"((?:\\.|[^"\\])*)"/)
       const fileMatch = raw.match(/"filename"\s*:\s*"((?:\\.|[^"\\])*)"/)
@@ -217,25 +242,27 @@ function selectModelForComplexity(
   requestedKey: keyof typeof ALLOWED_MODELS,
   messages: IncomingMessage[],
 ): string {
-  const hasImage = messages.some((m) => Boolean(m.imageDataUrl))
+  const hasImage = messages.some(
+    (m) => Boolean(m.imageDataUrl) || Boolean(m.imageDataUrls && m.imageDataUrls.length > 0),
+  )
   const lastText = (messages[messages.length - 1]?.text ?? '').toLowerCase()
+  const hasDocs = messages.some((m) => Boolean(m.documents && m.documents.length > 0))
 
-  // Ensure vision tasks always use the fast 120B vision-language model unless Mistral Large 4 was explicitly chosen
   if (hasImage) {
     if (requestedKey === 'mistral-large-4') return ALLOWED_MODELS['mistral-large-4']
     return ALLOWED_MODELS['nemotron-3.5-super-vl']
   }
 
-  // Respect explicit user choice when they switched away from the default Lightning model
   if (requestedKey !== 'nemotron-3.5-lightning') {
     return ALLOWED_MODELS[requestedKey]
   }
 
-  // Fast complexity-based routing using verified low-latency NVIDIA models
   const needsDeepOrToolModel =
+    hasDocs ||
     /\b(pdf|generate image|create image|draw|diagram|chart|plot|latest|current|news|who is|election|proof|theorem|derive|architecture|deep research|comprehensive|compare|algorithm)\b/.test(
       lastText,
-    ) || lastText.length > 260
+    ) ||
+    lastText.length > 260
 
   if (needsDeepOrToolModel) {
     return ALLOWED_MODELS['nemotron-3.5-super-vl']
@@ -247,11 +274,56 @@ function stripEmojis(text: string): string {
   return text.replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, '')
 }
 
+function modelLabel(modelId: string): string {
+  return MODEL_DISPLAY_NAMES[modelId] ?? modelId.split('/').pop() ?? modelId
+}
+
+function buildUpstreamBody(options: {
+  modelId: string
+  messages: Array<Record<string, unknown>>
+  toolsMode: 'auto' | 'none' | 'omit'
+  reasoningEffort: 'off' | 'medium' | 'high'
+  forceNoThinking: boolean
+  maxTokens: number
+}): Record<string, unknown> {
+  const { modelId, messages, toolsMode, reasoningEffort, forceNoThinking, maxTokens } = options
+  const isNemotron = modelId.startsWith('nvidia/nemotron-')
+  const isKimi = modelId === 'moonshotai/kimi-k3.1-pro'
+  const effectiveEffort = forceNoThinking ? 'off' : reasoningEffort
+
+  const body: Record<string, unknown> = {
+    model: modelId,
+    messages,
+    max_tokens: maxTokens,
+    stream: true,
+    temperature: 0.5,
+  }
+
+  if (isKimi) {
+    body.top_p = 0.95
+  }
+
+  if (toolsMode === 'auto') {
+    body.tools = ALL_TOOLS
+    body.tool_choice = 'auto'
+  } else if (toolsMode === 'none') {
+    body.tools = ALL_TOOLS
+    body.tool_choice = 'none'
+  }
+
+  if (isNemotron && effectiveEffort === 'off') {
+    body.chat_template_kwargs = { enable_thinking: false }
+  } else if (effectiveEffort !== 'off') {
+    body.reasoning_effort = effectiveEffort
+  }
+
+  return body
+}
+
 async function generateImageAsset(
   prompt: string,
   apiKey: string,
 ): Promise<{ url: string; dataUrl: string }> {
-  // 1. Fast, free, no-watermark official Black Forest Labs FLUX.1-schnell Space
   try {
     const startRes = await fetch(
       'https://black-forest-labs-flux-1-schnell.hf.space/gradio_api/call/infer',
@@ -259,7 +331,7 @@ async function generateImageAsset(
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ data: [prompt, 0, true, 1024, 768, 4] }),
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(12_000),
       },
     )
     if (startRes.ok) {
@@ -267,7 +339,7 @@ async function generateImageAsset(
       if (event_id) {
         const sseRes = await fetch(
           `https://black-forest-labs-flux-1-schnell.hf.space/gradio_api/call/infer/${event_id}`,
-          { signal: AbortSignal.timeout(35_000) },
+          { signal: AbortSignal.timeout(25_000) },
         )
         if (sseRes.ok) {
           const sseText = await sseRes.text()
@@ -276,7 +348,7 @@ async function generateImageAsset(
             const parsed = JSON.parse(match[1]) as Array<{ url?: string }>
             const fileUrl = parsed?.[0]?.url
             if (fileUrl) {
-              const imgRes = await fetch(fileUrl, { signal: AbortSignal.timeout(15_000) })
+              const imgRes = await fetch(fileUrl, { signal: AbortSignal.timeout(12_000) })
               if (imgRes.ok) {
                 const buf = Buffer.from(await imgRes.arrayBuffer())
                 const ext = fileUrl.toLowerCase().endsWith('.png') ? 'png' : 'webp'
@@ -296,7 +368,6 @@ async function generateImageAsset(
     // Fall through to NVIDIA NIM endpoint
   }
 
-  // 2. Fallback: NVIDIA NIM FLUX.1-schnell / FLUX.1-dev (no forbidden `seed` param)
   for (const endpoint of NVIDIA_IMAGE_MODELS) {
     try {
       const isSchnell = endpoint.includes('schnell')
@@ -314,7 +385,7 @@ async function generateImageAsset(
           steps: isSchnell ? 4 : 25,
           ...(isSchnell ? {} : { cfg_scale: 3.5 }),
         }),
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.timeout(25_000),
       })
       if (!res.ok) continue
       const data = (await res.json()) as {
@@ -486,6 +557,37 @@ async function performWebSearch(query: string): Promise<SearchResult[]> {
   return [...wiki, ...news, ...ddg].slice(0, 9)
 }
 
+function buildConversationUserContent(msg: IncomingMessage): string | Array<Record<string, unknown>> {
+  const parts: string[] = [msg.text]
+  if (msg.documents && msg.documents.length > 0) {
+    for (const doc of msg.documents) {
+      const metaBits = [
+        doc.kind === 'pdf' ? 'PDF' : 'Document',
+        doc.pageCount ? `${doc.pageCount} pages` : null,
+        doc.truncated ? 'partial extract' : null,
+      ]
+        .filter(Boolean)
+        .join(', ')
+      parts.push(`\n\n--- Attached ${metaBits}: ${doc.name} ---\n${doc.textContent}`)
+    }
+  }
+  const combinedText = parts.join('')
+
+  const images: string[] = []
+  if (msg.imageDataUrl) images.push(msg.imageDataUrl)
+  if (msg.imageDataUrls) {
+    for (const url of msg.imageDataUrls) {
+      if (!images.includes(url)) images.push(url)
+    }
+  }
+
+  if (images.length === 0) return combinedText
+  return [
+    { type: 'text', text: combinedText },
+    ...images.map((url) => ({ type: 'image_url', image_url: { url } })),
+  ]
+}
+
 export async function POST(request: Request) {
   const apiKey = process.env.NVIDIA_API_KEY
   if (!apiKey) return invalid('NVIDIA API is not configured.', 503)
@@ -522,7 +624,6 @@ export async function POST(request: Request) {
     if (typeof candidate.text !== 'string' || !candidate.text.trim())
       return invalid('Messages cannot be empty.')
     totalText += candidate.text.length
-    if (totalText > MAX_TOTAL_TEXT) return invalid('Conversation is too long. Start a new chat.')
 
     let imageDataUrl: string | undefined
     if (candidate.imageDataUrl !== undefined) {
@@ -532,11 +633,64 @@ export async function POST(request: Request) {
         candidate.imageDataUrl.length > MAX_IMAGE_DATA_LENGTH ||
         !imagePattern.test(candidate.imageDataUrl)
       ) {
-        return invalid('Image must be a PNG, JPEG, or WebP under 8 MB.')
+        return invalid('Image must be a PNG, JPEG, or WebP under 2.7 MB.')
       }
       imageDataUrl = candidate.imageDataUrl
     }
-    messages.push({ role: candidate.role, text: candidate.text.trim(), imageDataUrl })
+
+    let imageDataUrls: string[] | undefined
+    if (candidate.imageDataUrls !== undefined) {
+      if (candidate.role !== 'user' || !Array.isArray(candidate.imageDataUrls)) {
+        return invalid('Invalid image list.')
+      }
+      const validList: string[] = []
+      for (const rawImg of candidate.imageDataUrls.slice(0, MAX_IMAGES_PER_MSG)) {
+        if (
+          typeof rawImg === 'string' &&
+          rawImg.length <= MAX_IMAGE_DATA_LENGTH &&
+          imagePattern.test(rawImg)
+        ) {
+          validList.push(rawImg)
+        }
+      }
+      if (validList.length > 0) imageDataUrls = validList
+    }
+
+    let documents: IncomingDocument[] | undefined
+    if (candidate.documents !== undefined) {
+      if (candidate.role !== 'user' || !Array.isArray(candidate.documents)) {
+        return invalid('Invalid document attachments.')
+      }
+      const parsedDocs: IncomingDocument[] = []
+      for (const rawDoc of candidate.documents.slice(0, MAX_DOCS_PER_MSG)) {
+        if (!rawDoc || typeof rawDoc !== 'object') continue
+        const d = rawDoc as Record<string, unknown>
+        if (typeof d.name !== 'string' || typeof d.textContent !== 'string') continue
+        const clipped = d.textContent.slice(0, MAX_DOC_TEXT)
+        totalText += clipped.length
+        parsedDocs.push({
+          name: d.name.slice(0, 160),
+          kind: d.kind === 'pdf' ? 'pdf' : 'document',
+          pageCount: typeof d.pageCount === 'number' ? d.pageCount : undefined,
+          sizeBytes: typeof d.sizeBytes === 'number' ? d.sizeBytes : undefined,
+          textContent: clipped,
+          truncated: d.truncated === true || d.textContent.length > MAX_DOC_TEXT,
+        })
+      }
+      if (parsedDocs.length > 0) documents = parsedDocs
+    }
+
+    if (totalText > MAX_TOTAL_TEXT) {
+      return invalid('Conversation and attached documents exceed context limit. Start a new chat or attach fewer pages.')
+    }
+
+    messages.push({
+      role: candidate.role,
+      text: candidate.text.trim(),
+      imageDataUrl,
+      imageDataUrls,
+      documents,
+    })
   }
 
   const allowedTones = ['Balanced', 'Concise', 'Explanatory', 'Formal']
@@ -546,7 +700,7 @@ export async function POST(request: Request) {
   if (typeof modelKey !== 'string' || !(modelKey in ALLOWED_MODELS)) {
     return invalid('Choose an available model.')
   }
-  const reasoningEffort =
+  const reasoningEffort: 'off' | 'medium' | 'high' =
     body.reasoningEffort === 'medium' || body.reasoningEffort === 'high'
       ? body.reasoningEffort
       : 'off'
@@ -597,7 +751,7 @@ export async function POST(request: Request) {
         '2. **Diagrams**: Output a ```mermaid fenced block (e.g. `flowchart TD`, `sequenceDiagram`, `mindmap`) followed by a clear explanation.\n' +
         '3. **Interactive UI / Artifacts**: Output a ```artifact-html fenced block with self-contained HTML/CSS/JS to render a live interactive widget or UI preview.\n' +
         '4. **Mathematics (LaTeX)**: Always display math symbols and equations cleanly using LaTeX (`$...$` for inline math, `$$...$$` for display math) without extra spaces inside delimiters (e.g. `$x^2 + y^2 = z^2$`, not `$ x^2 $`). Never place math formulas inside markdown code blocks (```).\n' +
-        '5. **Handwritten Notes & Math Understanding**: Process uploaded images natively as a multimodal model—analyzing visual strokes, spatial layout, fraction bars, exponents, cancellations, arrows, and surrounding context together rather than relying only on traditional OCR. For handwritten math notes or sums, transcribe every step in LaTeX (`$...$` / `$$...$$`), verify each line, pinpoint any mistake on the exact step where it occurs, and walk through the corrected solution clearly.' +
+        '5. **Handwritten Notes, PDFs & Documents**: Process uploaded images and attached PDF/document extracts thoroughly—transcribing equations in LaTeX, summarizing key points accurately, and citing page numbers when available.' +
         (memoryContext
           ? `\n\nPrior Conversation Memory (from the user's local device history — use this to connect follow-up questions to earlier chats when relevant):\n${memoryContext}`
           : '') +
@@ -606,12 +760,7 @@ export async function POST(request: Request) {
     },
     ...messages.map((message) => ({
       role: message.role,
-      content: message.imageDataUrl
-        ? [
-            { type: 'text', text: message.text },
-            { type: 'image_url', image_url: { url: message.imageDataUrl } },
-          ]
-        : message.text,
+      content: buildConversationUserContent(message),
     })),
   ]
 
@@ -620,8 +769,14 @@ export async function POST(request: Request) {
 
   const stream = new ReadableStream({
     async start(controller) {
+      const requestStartedAt = Date.now()
+      const remainingMs = () => Math.max(0, TOTAL_BUDGET_MS - (Date.now() - requestStartedAt))
+
       const generatedImageFallback: string[] = []
+      const createdPdfs: Array<{ title: string; filename: string; url: string; pageCount: number }> = []
+      const completedSearches: Array<{ query: string; count: number }> = []
       let emittedAnyContent = false
+
       const emit = (payload: Record<string, unknown>) => {
         if (payload.type === 'content' && typeof payload.text === 'string' && payload.text.trim()) {
           emittedAnyContent = true
@@ -629,14 +784,38 @@ export async function POST(request: Request) {
         controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`))
       }
 
+      const emitStatus = (phase: string, label: string, detail?: string) => {
+        emit({ type: 'status', phase, label, ...(detail ? { detail } : {}) })
+      }
+
       try {
+        const lastMsg = messages[messages.length - 1]
+        const docCount = lastMsg?.documents?.length ?? 0
+        const imgCount =
+          (lastMsg?.imageDataUrl ? 1 : 0) + (lastMsg?.imageDataUrls?.length ?? 0)
+        if (docCount > 0 || imgCount > 0) {
+          const details: string[] = []
+          if (docCount > 0) {
+            const docNames = lastMsg!.documents!
+              .map((d) => (d.pageCount ? `${d.name} (${d.pageCount}p)` : d.name))
+              .join(', ')
+            details.push(`Reading ${docNames}`)
+          }
+          if (imgCount > 0) {
+            details.push(`Inspecting ${imgCount} ${imgCount === 1 ? 'image' : 'images'}`)
+          }
+          emitStatus('checking_data', 'Checking attached data…', details.join(' · '))
+        }
+
         let activeModel = selectedModel
-        const hasImageInput = messages.some((m) => Boolean(m.imageDataUrl))
+        const hasImageInput = messages.some(
+          (m) => Boolean(m.imageDataUrl) || Boolean(m.imageDataUrls && m.imageDataUrls.length > 0),
+        )
         const fallbackModels = hasImageInput
           ? ['nvidia/nemotron-3.5-super-vl-120b-a12b', 'mistralai/mistral-large-4-1t-a52b']
           : [
-              'nvidia/nemotron-3.5-super-vl-120b-a12b',
               'nvidia/nemotron-3.5-lightning-30b-a3b',
+              'nvidia/nemotron-3.5-super-vl-120b-a12b',
               'nvidia/nemotron-3.5-bolt-e4b',
             ]
         const triedModels = new Set<string>([activeModel])
@@ -645,57 +824,268 @@ export async function POST(request: Request) {
           if (next) triedModels.add(next)
           return next
         }
+
+        emitStatus(
+          'routing',
+          'Preparing model…',
+          `Model: ${modelLabel(activeModel)} · Thinking: ${reasoningEffort === 'off' ? 'Off' : reasoningEffort === 'medium' ? 'Medium' : 'High'}`,
+        )
+
         const heartbeat = setInterval(() => {
           try {
             emit({ type: 'ping' })
           } catch {
             // Stream closed
           }
-        }, 8000)
+        }, 7000)
+
+        const runSingleStreamAttempt = async (options: {
+          modelId: string
+          msgs: Array<Record<string, unknown>>
+          toolsMode: 'auto' | 'none' | 'omit'
+          forceNoThinking: boolean
+          maxTokens: number
+          attemptLabel: string
+        }): Promise<{
+          ok: boolean
+          status?: number
+          errText?: string
+          roundContent: string
+          toolCalls: ToolCallAccumulator[]
+          timedOutWaitingContent?: boolean
+        }> => {
+          const { modelId, msgs, toolsMode, forceNoThinking, maxTokens, attemptLabel } = options
+          const budget = remainingMs()
+          if (budget < 4_000) {
+            return { ok: false, roundContent: '', toolCalls: [], errText: 'Request budget exhausted' }
+          }
+
+          const isSlowThirdParty =
+            modelId === 'mistralai/mistral-large-4-1t-a52b' ||
+            modelId === 'moonshotai/kimi-k3.1-pro'
+          const connectTimeoutMs = Math.min(budget, isSlowThirdParty ? 14_000 : 24_000)
+          const streamTimeoutMs = Math.min(budget, forceNoThinking ? 22_000 : 34_000)
+
+          const attemptAbort = new AbortController()
+          let gotFirstDelta = false
+          const connectTimer = setTimeout(() => {
+            if (!gotFirstDelta) attemptAbort.abort('connect-timeout')
+          }, connectTimeoutMs)
+          const streamTimer = setTimeout(() => {
+            attemptAbort.abort('stream-timeout')
+          }, streamTimeoutMs)
+
+          const combinedSignal = AbortSignal.any([request.signal, attemptAbort.signal])
+
+          let upstream: Response
+          try {
+            upstream = await fetch(NVIDIA_URL, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${apiKey}`,
+                Accept: 'text/event-stream',
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify(
+                buildUpstreamBody({
+                  modelId,
+                  messages: msgs,
+                  toolsMode,
+                  reasoningEffort,
+                  forceNoThinking,
+                  maxTokens,
+                }),
+              ),
+              signal: combinedSignal,
+            })
+          } catch (err) {
+            clearTimeout(connectTimer)
+            clearTimeout(streamTimer)
+            return {
+              ok: false,
+              roundContent: '',
+              toolCalls: [],
+              errText: err instanceof Error ? err.message : 'Upstream connection failed',
+            }
+          }
+
+          if (!upstream.ok || !upstream.body) {
+            clearTimeout(connectTimer)
+            clearTimeout(streamTimer)
+            const errText = await upstream.text().catch(() => '')
+            return {
+              ok: false,
+              status: upstream.status,
+              errText,
+              roundContent: '',
+              toolCalls: [],
+            }
+          }
+
+          const reader = upstream.body.getReader()
+          let buffer = ''
+          let roundContent = ''
+          let inThinkTag = false
+          const toolCalls = new Map<number, ToolCallAccumulator>()
+
+          const emitFilteredContent = (rawDelta: string) => {
+            let chunk = rawDelta
+            while (chunk.length > 0) {
+              if (inThinkTag) {
+                const closeIdx = chunk.indexOf('</think>')
+                if (closeIdx === -1) {
+                  if (reasoningEffort !== 'off') {
+                    const clean = stripEmojis(chunk)
+                    if (clean) emit({ type: 'thinking', text: clean })
+                  }
+                  chunk = ''
+                } else {
+                  const thinkPart = chunk.slice(0, closeIdx)
+                  if (thinkPart && reasoningEffort !== 'off') {
+                    const clean = stripEmojis(thinkPart)
+                    if (clean) emit({ type: 'thinking', text: clean })
+                  }
+                  inThinkTag = false
+                  chunk = chunk.slice(closeIdx + '</think>'.length)
+                }
+              } else {
+                const openIdx = chunk.indexOf('<think>')
+                if (openIdx === -1) {
+                  roundContent += chunk
+                  emit({ type: 'content', text: chunk })
+                  chunk = ''
+                } else {
+                  const visiblePart = chunk.slice(0, openIdx)
+                  if (visiblePart) {
+                    roundContent += visiblePart
+                    emit({ type: 'content', text: visiblePart })
+                  }
+                  inThinkTag = true
+                  chunk = chunk.slice(openIdx + '<think>'.length)
+                }
+              }
+            }
+          }
+
+          const processLine = (line: string) => {
+            const payload = line.trim().replace(/^data:\s*/, '')
+            if (!payload || payload === '[DONE]') return
+            try {
+              const event = JSON.parse(payload) as {
+                choices?: Array<{
+                  delta?: {
+                    content?: string
+                    reasoning_content?: string
+                    reasoning?: string
+                    tool_calls?: Array<{
+                      index?: number
+                      id?: string
+                      function?: { name?: string; arguments?: string }
+                    }>
+                  }
+                }>
+              }
+              const delta = event.choices?.[0]?.delta
+              if (!delta) return
+
+              if (!gotFirstDelta && (delta.reasoning_content || delta.reasoning || delta.content || delta.tool_calls)) {
+                gotFirstDelta = true
+                clearTimeout(connectTimer)
+              }
+
+              const reasoning = delta.reasoning_content ?? delta.reasoning
+              if (reasoning && reasoningEffort !== 'off' && !forceNoThinking) {
+                const cleanReasoning = stripEmojis(reasoning)
+                if (cleanReasoning) emit({ type: 'thinking', text: cleanReasoning })
+              }
+              if (delta.content) {
+                emitFilteredContent(delta.content)
+              }
+              if (delta.tool_calls) {
+                for (const tc of delta.tool_calls) {
+                  const idx = tc.index ?? 0
+                  const existing = toolCalls.get(idx) ?? {
+                    id: tc.id || `call_${idx}`,
+                    name: '',
+                    arguments: '',
+                  }
+                  if (tc.id) existing.id = tc.id
+                  if (tc.function?.name) existing.name += tc.function.name
+                  if (tc.function?.arguments) existing.arguments += tc.function.arguments
+                  toolCalls.set(idx, existing)
+                }
+              }
+            } catch {
+              // Ignore keep-alive or provider metadata lines.
+            }
+          }
+
+          let timedOutWaitingContent = false
+          try {
+            while (true) {
+              if (!roundContent && toolCalls.size === 0 && remainingMs() < 12_000 && !forceNoThinking) {
+                timedOutWaitingContent = true
+                attemptAbort.abort('budget-guard')
+                break
+              }
+              const { done, value } = await reader.read()
+              if (done) break
+              buffer += decoder.decode(value, { stream: true })
+              const lines = buffer.split('\n')
+              buffer = lines.pop() ?? ''
+              for (const line of lines) processLine(line)
+            }
+            if (buffer.trim()) processLine(buffer)
+          } catch {
+            if (!roundContent && toolCalls.size === 0 && attemptAbort.signal.aborted) {
+              timedOutWaitingContent = true
+            }
+          } finally {
+            clearTimeout(connectTimer)
+            clearTimeout(streamTimer)
+            reader.releaseLock()
+          }
+
+          const resolvedCalls = Array.from(toolCalls.values())
+          return {
+            ok: Boolean(roundContent.trim() || resolvedCalls.length > 0),
+            roundContent,
+            toolCalls: resolvedCalls,
+            timedOutWaitingContent,
+            errText: attemptLabel,
+          }
+        }
 
         try {
-          for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-            const callUpstream = (
-              modelId: string,
-              msgs: Array<Record<string, unknown>>,
-              includeExtras: boolean,
-            ) =>
-              fetch(NVIDIA_URL, {
-                method: 'POST',
-                headers: {
-                  Authorization: `Bearer ${apiKey}`,
-                  Accept: 'text/event-stream',
-                  'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                  model: modelId,
-                  messages: msgs,
-                  tools:
-                    includeExtras && round < MAX_TOOL_ROUNDS
-                      ? [WEB_SEARCH_TOOL, GENERATE_IMAGE_TOOL, CREATE_DIAGRAM_TOOL, CREATE_PDF_TOOL]
-                      : undefined,
-                  tool_choice: includeExtras && round < MAX_TOOL_ROUNDS ? 'auto' : undefined,
-                  max_tokens: 4096,
-                  stream: true,
-                  temperature: 0.5,
-                  top_p: 1,
-                  ...(includeExtras && reasoningEffort !== 'off'
-                    ? { reasoning_effort: reasoningEffort }
-                    : {}),
-                }),
-                signal: AbortSignal.any([request.signal, AbortSignal.timeout(45_000)]),
-              })
+          for (let toolRound = 0; toolRound <= MAX_TOOL_ROUNDS; toolRound++) {
+            if (remainingMs() < 4_500) break
 
-            let upstream: Response | null = null
-            try {
-              upstream = await callUpstream(activeModel, conversation, true)
-            } catch {
-              upstream = null
-            }
+            const isFinalRound = toolRound >= MAX_TOOL_ROUNDS
+            const toolsMode: 'auto' | 'none' = isFinalRound ? 'none' : 'auto'
+            const maxTokens = reasoningEffort !== 'off' ? 16384 : 12288
 
-            // Graceful fallback if a model rejects image_url, tools, or reasoning_effort
-            if (upstream && (upstream.status === 400 || upstream.status === 422)) {
-              const safeConversation = messages.some((m) => m.imageDataUrl)
+            emitStatus(
+              reasoningEffort !== 'off' ? 'thinking' : 'generating',
+              reasoningEffort !== 'off' ? 'Thinking…' : 'Generating response…',
+              toolRound > 0
+                ? `Synthesizing results with ${modelLabel(activeModel)}`
+                : `Running ${modelLabel(activeModel)}`,
+            )
+
+            let attempt = await runSingleStreamAttempt({
+              modelId: activeModel,
+              msgs: conversation,
+              toolsMode,
+              forceNoThinking: false,
+              maxTokens,
+              attemptLabel: `primary-${activeModel}`,
+            })
+
+            // Handle 400/422 parameter or image rejection on the active model
+            if (!attempt.ok && (attempt.status === 400 || attempt.status === 422)) {
+              const lowerErr = (attempt.errText ?? '').toLowerCase()
+              const imageRejected = hasImageInput && /image|vision|multimodal|content/.test(lowerErr)
+              const safeMsgs = imageRejected
                 ? conversation.map((msg) =>
                     Array.isArray(msg.content)
                       ? {
@@ -708,160 +1098,70 @@ export async function POST(request: Request) {
                               )
                               .map((part) => part.text ?? '')
                               .join('\n') +
-                            '\n[Note: User attached an image, but the selected model could not process image inputs.]',
+                            '\n[Note: User attached an image, but this model could not process image inputs.]',
                         }
                       : msg,
                   )
                 : conversation
-              try {
-                upstream = await callUpstream(activeModel, safeConversation, false)
-              } catch {
-                upstream = null
-              }
+
+              attempt = await runSingleStreamAttempt({
+                modelId: activeModel,
+                msgs: safeMsgs,
+                toolsMode: imageRejected ? 'omit' : toolsMode,
+                forceNoThinking: true,
+                maxTokens: 8192,
+                attemptLabel: `safe-retry-${activeModel}`,
+              })
             }
 
-            // Retry with fallback model on timeout, rate-limit, or transient server error
-            if (!upstream || !upstream.ok || !upstream.body) {
-              while (true) {
-                const fb = pickNextFallback()
-                if (!fb) break
-                await new Promise((r) => setTimeout(r, 300))
-                try {
-                  const retry = await callUpstream(fb, conversation, fb !== 'nvidia/nemotron-3.5-bolt-e4b')
-                  if (retry.ok && retry.body) {
-                    activeModel = fb
-                    upstream = retry
-                    break
-                  }
-                } catch {
-                  // Try next fallback
-                }
-              }
+            // Fallback across reliable models if primary failed, timed out, or returned empty
+            while (!attempt.ok && !emittedAnyContent && remainingMs() >= 6_000) {
+              const fb = pickNextFallback()
+              if (!fb) break
+              emitStatus(
+                'retrying',
+                'Switching to backup model…',
+                `${modelLabel(activeModel)} was slow or unavailable; trying ${modelLabel(fb)}`,
+              )
+              activeModel = fb
+              const fbForceNoThinking = attempt.timedOutWaitingContent === true || remainingMs() < 22_000
+              attempt = await runSingleStreamAttempt({
+                modelId: activeModel,
+                msgs: conversation,
+                toolsMode: activeModel === 'nvidia/nemotron-3.5-bolt-e4b' ? 'omit' : toolsMode,
+                forceNoThinking: fbForceNoThinking,
+                maxTokens: 8192,
+                attemptLabel: `fallback-${activeModel}`,
+              })
             }
 
-            if (!upstream || !upstream.ok || !upstream.body) {
-              const detail = upstream ? await upstream.text().catch(() => '') : ''
-              if (!emittedAnyContent) {
-                if (upstream?.status === 520 && detail.includes('Origin is disallowed')) {
-                  emit({
-                    type: 'error',
-                    error:
-                      "NVIDIA's API domain is blocked by this workspace's internet access settings.",
-                  })
-                } else {
-                  emit({
-                    type: 'error',
-                    error: detail.toLowerCase().includes('rate')
-                      ? 'The model is rate limited. Please retry shortly.'
-                      : 'The model request failed.',
-                  })
-                }
+            if (!attempt.ok) {
+              if (attempt.status === 520 && (attempt.errText ?? '').includes('Origin is disallowed')) {
+                emit({
+                  type: 'error',
+                  error:
+                    "NVIDIA's API domain is blocked by this workspace's internet access settings.",
+                })
+                break
               }
               break
             }
 
-            const reader = upstream.body.getReader()
-            let buffer = ''
-            let roundContent = ''
-            const toolCalls = new Map<number, ToolCallAccumulator>()
-
-            const processLine = (line: string) => {
-              const payload = line.trim().replace(/^data:\s*/, '')
-              if (!payload || payload === '[DONE]') return
-              try {
-                const event = JSON.parse(payload) as {
-                  choices?: Array<{
-                    delta?: {
-                      content?: string
-                      reasoning_content?: string
-                      reasoning?: string
-                      tool_calls?: Array<{
-                        index?: number
-                        id?: string
-                        function?: { name?: string; arguments?: string }
-                      }>
-                    }
-                  }>
-                }
-                const delta = event.choices?.[0]?.delta
-                if (!delta) return
-
-                const reasoning = delta.reasoning_content ?? delta.reasoning
-                if (reasoning && reasoningEffort !== 'off') {
-                  const cleanReasoning = stripEmojis(reasoning)
-                  if (cleanReasoning) emit({ type: 'thinking', text: cleanReasoning })
-                }
-                if (delta.content) {
-                  roundContent += delta.content
-                  emit({ type: 'content', text: delta.content })
-                }
-                if (delta.tool_calls) {
-                  for (const tc of delta.tool_calls) {
-                    const idx = tc.index ?? 0
-                    const existing = toolCalls.get(idx) ?? {
-                      id: tc.id || `call_${idx}`,
-                      name: '',
-                      arguments: '',
-                    }
-                    if (tc.id) existing.id = tc.id
-                    if (tc.function?.name) existing.name += tc.function.name
-                    if (tc.function?.arguments) existing.arguments += tc.function.arguments
-                    toolCalls.set(idx, existing)
-                  }
-                }
-              } catch {
-                // Ignore keep-alive or provider metadata lines.
-              }
-            }
-
-            try {
-              while (true) {
-                const { done, value } = await reader.read()
-                if (done) break
-                buffer += decoder.decode(value, { stream: true })
-                const lines = buffer.split('\n')
-                buffer = lines.pop() ?? ''
-                for (const line of lines) processLine(line)
-              }
-              if (buffer.trim()) processLine(buffer)
-            } catch {
-              // If the stream drops mid-response after partial output, keep what we have cleanly.
-              if (!emittedAnyContent && toolCalls.size === 0) {
-                const fb = pickNextFallback()
-                if (fb) {
-                  activeModel = fb
-                  continue
-                }
-              }
-              break
-            } finally {
-              reader.releaseLock()
-            }
-
-            if (toolCalls.size === 0) {
-              // If upstream returned empty content (e.g. spent tokens only on reasoning), retry once with fallback model
-              if (!roundContent.trim() && !emittedAnyContent) {
-                const fb = pickNextFallback()
-                if (fb) {
-                  activeModel = fb
-                  continue
-                }
-              }
+            if (attempt.toolCalls.length === 0) {
               break
             }
 
-            const resolvedCalls = Array.from(toolCalls.values())
             conversation.push({
               role: 'assistant',
-              content: roundContent || null,
-              tool_calls: resolvedCalls.map((call) => ({
+              content: attempt.roundContent || null,
+              tool_calls: attempt.toolCalls.map((call) => ({
                 id: call.id,
                 type: 'function',
                 function: { name: call.name, arguments: call.arguments },
               })),
             })
 
-            for (const call of resolvedCalls) {
+            for (const call of attempt.toolCalls) {
               if (call.name === 'web_search') {
                 let query = ''
                 try {
@@ -879,9 +1179,16 @@ export async function POST(request: Request) {
                   continue
                 }
 
+                emitStatus('web_search', 'Searching the web…', `Query: "${query}"`)
                 emit({ type: 'tool_start', tool: 'web_search', query })
                 const results = await performWebSearch(query)
+                completedSearches.push({ query, count: results.length })
                 emit({ type: 'tool_result', tool: 'web_search', query, results })
+                emitStatus(
+                  'web_search_done',
+                  'Checking search results…',
+                  `Found ${results.length} sources for "${query}"`,
+                )
 
                 const compactResults = results.map((r) => ({
                   title: r.title,
@@ -912,6 +1219,7 @@ export async function POST(request: Request) {
                   continue
                 }
 
+                emitStatus('generate_image', 'Generating image…', prompt.slice(0, 90))
                 emit({ type: 'tool_start', tool: 'generate_image', query: prompt })
                 try {
                   const asset = await generateImageAsset(prompt, apiKey)
@@ -960,6 +1268,7 @@ export async function POST(request: Request) {
                   })
                   continue
                 }
+                emitStatus('create_diagram', 'Creating diagram…', `Rendering "${title}"`)
                 emit({ type: 'tool_start', tool: 'create_diagram', query: title })
                 try {
                   const diagram = await saveDiagramPng(mermaid, title)
@@ -1008,6 +1317,7 @@ export async function POST(request: Request) {
                   })
                   continue
                 }
+                emitStatus('create_pdf', 'Creating PDF…', `Building "${title}"`)
                 emit({ type: 'tool_start', tool: 'create_pdf', query: title })
                 try {
                   const pdf = await createPdfFile({
@@ -1017,6 +1327,12 @@ export async function POST(request: Request) {
                     sections,
                   })
                   const url = `/api/files/${pdf.storedName}`
+                  createdPdfs.push({
+                    title,
+                    filename: pdf.displayName,
+                    url,
+                    pageCount: pdf.pageCount,
+                  })
                   emit({
                     type: 'pdf_file',
                     url,
@@ -1038,6 +1354,11 @@ export async function POST(request: Request) {
                       },
                     ],
                   })
+                  emitStatus(
+                    'pdf_ready',
+                    'Finalizing PDF…',
+                    `${pdf.displayName} · ${pdf.pageCount} ${pdf.pageCount === 1 ? 'page' : 'pages'}`,
+                  )
                   conversation.push({
                     role: 'tool',
                     tool_call_id: call.id,
@@ -1071,8 +1392,50 @@ export async function POST(request: Request) {
             }
           }
 
-          if (!emittedAnyContent && generatedImageFallback.length > 0) {
-            emit({ type: 'content', text: generatedImageFallback.join('\n\n') })
+          // Guaranteed final fast synthesis if no visible content was emitted yet
+          if (!emittedAnyContent && remainingMs() >= 4_500) {
+            emitStatus(
+              'finalizing',
+              'Finalizing response…',
+              'Synthesizing final answer with fast non-thinking pass',
+            )
+            const synthModel = hasImageInput
+              ? 'nvidia/nemotron-3.5-super-vl-120b-a12b'
+              : 'nvidia/nemotron-3.5-lightning-30b-a3b'
+            await runSingleStreamAttempt({
+              modelId: synthModel,
+              msgs: conversation,
+              toolsMode: 'none',
+              forceNoThinking: true,
+              maxTokens: 8192,
+              attemptLabel: 'guaranteed-synthesis',
+            })
+          }
+
+          // Deterministic safety net if tools produced artifacts but upstream still emitted 0 text
+          if (!emittedAnyContent) {
+            const fallbackBlocks: string[] = []
+            if (createdPdfs.length > 0) {
+              fallbackBlocks.push(
+                createdPdfs
+                  .map(
+                    (p) =>
+                      `Created **${p.title}** (\`${p.filename}\`, ${p.pageCount} ${p.pageCount === 1 ? 'page' : 'pages'}). Use the PDF card above to open or download it.`,
+                  )
+                  .join('\n\n'),
+              )
+            }
+            if (generatedImageFallback.length > 0) {
+              fallbackBlocks.push(generatedImageFallback.join('\n\n'))
+            }
+            if (fallbackBlocks.length > 0) {
+              emit({ type: 'content', text: fallbackBlocks.join('\n\n') })
+            } else if (completedSearches.length > 0) {
+              emit({
+                type: 'content',
+                text: `Completed web search for ${completedSearches.map((s) => `"${s.query}"`).join(', ')}. Review the sources in the activity panel above, or retry for a full summary.`,
+              })
+            }
           }
         } finally {
           clearInterval(heartbeat)

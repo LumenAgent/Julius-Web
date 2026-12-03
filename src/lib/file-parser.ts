@@ -1,0 +1,289 @@
+export type ParsedAttachment = {
+  id: string
+  kind: 'image' | 'pdf' | 'document'
+  name: string
+  mimeType: string
+  sizeBytes: number
+  /** Base64 image data URL for image attachments (or scanned PDF fallback). */
+  imageDataUrl?: string
+  /** Rendered page images for scanned/image-only PDFs. */
+  scannedPageImages?: string[]
+  /** Extracted text content for PDFs and text/code/docx documents. */
+  textContent?: string
+  pageCount?: number
+  truncated?: boolean
+  /** Original raw file Blob for local IndexedDB persistence and in-page viewing. */
+  blob: Blob
+}
+
+const MAX_PDF_CHARS = 180_000
+const MAX_DOC_CHARS = 180_000
+const MAX_IMAGE_DATA_URL_LEN = 1_400_000
+const MAX_SCANNED_PAGES = 3
+
+const TEXT_EXTENSIONS = new Set([
+  'txt',
+  'md',
+  'markdown',
+  'csv',
+  'tsv',
+  'json',
+  'xml',
+  'yaml',
+  'yml',
+  'log',
+  'tex',
+  'py',
+  'js',
+  'jsx',
+  'ts',
+  'tsx',
+  'html',
+  'htm',
+  'css',
+  'sql',
+  'sh',
+  'env',
+])
+
+function makeId(): string {
+  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+export function isSupportedUploadFile(file: File): boolean {
+  const lower = file.name.toLowerCase()
+  const ext = lower.includes('.') ? lower.split('.').pop() ?? '' : ''
+  if (file.type.startsWith('image/')) return true
+  if (file.type === 'application/pdf' || ext === 'pdf') return true
+  if (
+    file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    ext === 'docx'
+  ) {
+    return true
+  }
+  if (file.type.startsWith('text/') || file.type === 'application/json') return true
+  return TEXT_EXTENSIONS.has(ext)
+}
+
+export async function compressImageToDataUrl(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error('Could not read image.'))
+    reader.onload = () => {
+      const rawUrl = String(reader.result)
+      const img = new window.Image()
+      img.onerror = () => resolve(rawUrl)
+      img.onload = () => {
+        const tryEncode = (maxSide: number, quality: number): string => {
+          const scale = Math.min(1, maxSide / Math.max(img.width, img.height))
+          const w = Math.max(1, Math.round(img.width * scale))
+          const h = Math.max(1, Math.round(img.height * scale))
+          const canvas = document.createElement('canvas')
+          canvas.width = w
+          canvas.height = h
+          const ctx = canvas.getContext('2d')
+          if (!ctx) return rawUrl
+          ctx.drawImage(img, 0, 0, w, h)
+          return canvas.toDataURL('image/jpeg', quality)
+        }
+
+        let out = tryEncode(1400, 0.85)
+        if (out.length > MAX_IMAGE_DATA_URL_LEN) out = tryEncode(1200, 0.76)
+        if (out.length > MAX_IMAGE_DATA_URL_LEN) out = tryEncode(960, 0.68)
+        resolve(out)
+      }
+      img.src = rawUrl
+    }
+    reader.readAsDataURL(file)
+  })
+}
+
+async function parsePdfFile(
+  file: File,
+  onProgress?: (status: string) => void,
+): Promise<ParsedAttachment> {
+  onProgress?.(`Loading ${file.name}…`)
+  const pdfjs = await import('pdfjs-dist')
+  pdfjs.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs'
+
+  const buffer = await file.arrayBuffer()
+  const loadingTask = pdfjs.getDocument({ data: new Uint8Array(buffer) })
+  const pdf = await loadingTask.promise
+  const pageCount = pdf.numPages
+
+  const pageTexts: string[] = []
+  let totalChars = 0
+  let truncated = false
+
+  for (let p = 1; p <= pageCount; p++) {
+    onProgress?.(`Reading PDF (${p}/${pageCount})…`)
+    const page = await pdf.getPage(p)
+    const content = await page.getTextContent()
+    const lineItems = content.items
+      .map((item) => ('str' in item ? item.str : ''))
+      .filter(Boolean)
+    const pageText = lineItems.join(' ').replace(/\s+/g, ' ').trim()
+    if (pageText) {
+      const block = `[Page ${p}]\n${pageText}`
+      if (totalChars + block.length > MAX_PDF_CHARS) {
+        const remaining = Math.max(0, MAX_PDF_CHARS - totalChars)
+        if (remaining > 80) pageTexts.push(block.slice(0, remaining))
+        truncated = true
+        break
+      }
+      pageTexts.push(block)
+      totalChars += block.length
+    }
+  }
+
+  const combinedText = pageTexts.join('\n\n')
+  const avgCharsPerPage = pageCount > 0 ? combinedText.length / pageCount : 0
+  let scannedPageImages: string[] | undefined
+
+  // If the PDF appears scanned or image-based (very little extractable text), render key pages
+  if (avgCharsPerPage < 50 && pageCount > 0) {
+    const pagesToRender = Math.min(pageCount, MAX_SCANNED_PAGES)
+    scannedPageImages = []
+    for (let p = 1; p <= pagesToRender; p++) {
+      onProgress?.(`Rendering scanned page ${p}/${pagesToRender}…`)
+      const page = await pdf.getPage(p)
+      const baseViewport = page.getViewport({ scale: 1 })
+      const scale = Math.min(1.8, 1200 / Math.max(baseViewport.width, baseViewport.height))
+      const viewport = page.getViewport({ scale })
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.max(1, Math.round(viewport.width))
+      canvas.height = Math.max(1, Math.round(viewport.height))
+      const ctx = canvas.getContext('2d')
+      if (ctx) {
+        await page.render({ canvas, canvasContext: ctx, viewport }).promise
+        const jpegUrl = canvas.toDataURL('image/jpeg', 0.78)
+        if (jpegUrl.length <= 950_000) {
+          scannedPageImages.push(jpegUrl)
+        }
+      }
+    }
+  }
+
+  return {
+    id: makeId(),
+    kind: 'pdf',
+    name: file.name,
+    mimeType: 'application/pdf',
+    sizeBytes: file.size,
+    pageCount,
+    textContent:
+      combinedText ||
+      `[Scanned PDF: ${file.name}, ${pageCount} pages. Visual page captures attached for inspection.]`,
+    scannedPageImages: scannedPageImages?.length ? scannedPageImages : undefined,
+    truncated,
+    blob: file,
+  }
+}
+
+async function parseDocxFile(
+  file: File,
+  onProgress?: (status: string) => void,
+): Promise<ParsedAttachment> {
+  onProgress?.(`Extracting ${file.name}…`)
+  const JSZip = (await import('jszip')).default
+  const zip = await JSZip.loadAsync(await file.arrayBuffer())
+  const docXml = await zip.file('word/document.xml')?.async('string')
+  if (!docXml) {
+    throw new Error('Could not read text from this DOCX file.')
+  }
+  const parser = new DOMParser()
+  const xml = parser.parseFromString(docXml, 'application/xml')
+  const paragraphs = Array.from(xml.getElementsByTagName('w:p'))
+  const lines = paragraphs
+    .map((p) =>
+      Array.from(p.getElementsByTagName('w:t'))
+        .map((t) => t.textContent ?? '')
+        .join(''),
+    )
+    .map((l) => l.trim())
+    .filter(Boolean)
+
+  const fullText = lines.join('\n\n')
+  const truncated = fullText.length > MAX_DOC_CHARS
+  return {
+    id: makeId(),
+    kind: 'document',
+    name: file.name,
+    mimeType: file.type || 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    sizeBytes: file.size,
+    textContent: fullText.slice(0, MAX_DOC_CHARS),
+    truncated,
+    blob: file,
+  }
+}
+
+export async function parseClientFile(
+  file: File,
+  onProgress?: (status: string) => void,
+): Promise<ParsedAttachment> {
+  const lower = file.name.toLowerCase()
+  const ext = lower.includes('.') ? lower.split('.').pop() ?? '' : ''
+
+  if (file.type.startsWith('image/')) {
+    if (file.size > 20 * 1024 * 1024) {
+      throw new Error('Image must be under 20 MB.')
+    }
+    onProgress?.(`Optimizing ${file.name}…`)
+    const imageDataUrl = await compressImageToDataUrl(file)
+    return {
+      id: makeId(),
+      kind: 'image',
+      name: file.name || `image-${Date.now()}.jpg`,
+      mimeType: file.type,
+      sizeBytes: file.size,
+      imageDataUrl,
+      blob: file,
+    }
+  }
+
+  if (file.type === 'application/pdf' || ext === 'pdf') {
+    if (file.size > 40 * 1024 * 1024) {
+      throw new Error('PDF must be under 40 MB.')
+    }
+    return parsePdfFile(file, onProgress)
+  }
+
+  if (
+    file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    ext === 'docx'
+  ) {
+    if (file.size > 25 * 1024 * 1024) {
+      throw new Error('DOCX file must be under 25 MB.')
+    }
+    return parseDocxFile(file, onProgress)
+  }
+
+  if (isSupportedUploadFile(file)) {
+    if (file.size > 10 * 1024 * 1024) {
+      throw new Error('Text/code file must be under 10 MB.')
+    }
+    onProgress?.(`Reading ${file.name}…`)
+    const text = await file.text()
+    const truncated = text.length > MAX_DOC_CHARS
+    return {
+      id: makeId(),
+      kind: 'document',
+      name: file.name,
+      mimeType: file.type || 'text/plain',
+      sizeBytes: file.size,
+      textContent: text.slice(0, MAX_DOC_CHARS),
+      truncated,
+      blob: file,
+    }
+  }
+
+  throw new Error('Unsupported file type. Upload images, PDFs, DOCX, or text/code files.')
+}

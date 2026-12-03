@@ -14,6 +14,13 @@ import { CameraModal } from './CameraModal'
 import { JuliusBrand } from './JuliusLogo'
 import { RichMessage } from './RichMessage'
 import { copyToClipboard } from '@/lib/copy'
+import {
+  formatBytes,
+  isSupportedUploadFile,
+  parseClientFile,
+  type ParsedAttachment,
+} from '@/lib/file-parser'
+import { clearAllMediaBlobs, getMediaBlob, saveMediaBlob } from '@/lib/media-store'
 import * as I from './icons'
 
 type SearchHit = {
@@ -39,6 +46,35 @@ type PdfAttachment = {
   dataUrl?: string
 }
 
+type BackendStep = {
+  phase: string
+  label: string
+  detail?: string
+}
+
+type MessageAttachment = {
+  id: string
+  kind: 'image' | 'pdf' | 'document'
+  name: string
+  mimeType: string
+  sizeBytes: number
+  pageCount?: number
+  imageDataUrl?: string
+  scannedPageImages?: string[]
+  textContent?: string
+  truncated?: boolean
+}
+
+type ViewerItem = {
+  kind: 'image' | 'pdf' | 'document'
+  name: string
+  src?: string
+  mediaId?: string
+  textContent?: string
+  pageCount?: number
+  sizeBytes?: number
+}
+
 function dataUrlToBlobUrl(dataUrl: string): string | null {
   try {
     const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/)
@@ -61,10 +97,13 @@ type Message = {
   text: string
   imageDataUrl?: string
   imageName?: string
+  attachments?: MessageAttachment[]
   activity?: {
     thinkingText?: string
     searches?: SearchAction[]
     pdfs?: PdfAttachment[]
+    steps?: BackendStep[]
+    summaryLabel?: string
     durationMs?: number
   }
 }
@@ -188,11 +227,11 @@ function decodeShare(value: string): { title: string; messages: Message[] } | nu
 function useClickAway(cb: () => void) {
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => {
-    const close = (event: MouseEvent) => {
+    const close = (event: PointerEvent) => {
       if (ref.current && !ref.current.contains(event.target as Node)) cb()
     }
-    document.addEventListener('mousedown', close)
-    return () => document.removeEventListener('mousedown', close)
+    document.addEventListener('pointerdown', close)
+    return () => document.removeEventListener('pointerdown', close)
   }, [cb])
   return ref
 }
@@ -275,33 +314,63 @@ function ModelSelector({
 }
 
 function AttachmentPreview({
-  attachment,
+  attachments,
+  onOpen,
   onRemove,
 }: {
-  attachment: Attachment
-  onRemove: () => void
+  attachments: ParsedAttachment[]
+  onOpen: (att: ParsedAttachment) => void
+  onRemove: (id: string) => void
 }) {
+  if (attachments.length === 0) return null
   return (
-    <div className="mb-3 flex w-fit max-w-full items-center gap-2 rounded-xl border border-graphite/80 bg-obsidian p-1.5 pr-2 text-xs text-titanium">
-      <div className="relative size-12 shrink-0 overflow-hidden rounded-lg border border-graphite/80 bg-graphite">
-        <Image
-          src={attachment.dataUrl}
-          alt={`Preview of ${attachment.name}`}
-          fill
-          unoptimized
-          sizes="48px"
-          className="object-cover"
-        />
-      </div>
-      <span className="max-w-44 truncate">{attachment.name}</span>
-      <button
-        type="button"
-        onClick={onRemove}
-        aria-label="Remove attachment"
-        className="rounded-md p-1 text-titanium transition hover:bg-graphite/50 hover:text-alabaster"
-      >
-        <I.CloseIcon size={14} />
-      </button>
+    <div className="mb-3 flex flex-wrap gap-2">
+      {attachments.map((att) => (
+        <div
+          key={att.id}
+          className="flex w-fit max-w-full items-center gap-2 rounded-xl border border-graphite/80 bg-obsidian p-1.5 pr-2 text-xs text-titanium"
+        >
+          <button
+            type="button"
+            onClick={() => onOpen(att)}
+            className="flex min-w-0 items-center gap-2 text-left transition hover:opacity-85"
+            title={`Open ${att.name}`}
+          >
+            {att.kind === 'image' && att.imageDataUrl ? (
+              <div className="relative size-11 shrink-0 overflow-hidden rounded-lg border border-graphite/80 bg-graphite">
+                <Image
+                  src={att.imageDataUrl}
+                  alt={`Preview of ${att.name}`}
+                  fill
+                  unoptimized
+                  sizes="44px"
+                  className="object-cover"
+                />
+              </div>
+            ) : (
+              <div className="grid size-11 shrink-0 place-items-center rounded-lg border border-graphite/80 bg-gold/15 text-alabaster">
+                <I.FileIcon size={17} />
+              </div>
+            )}
+            <div className="min-w-0">
+              <span className="block max-w-44 truncate font-medium text-alabaster">{att.name}</span>
+              <span className="block text-[10px] text-titanium">
+                {att.kind === 'pdf' && att.pageCount
+                  ? `PDF · ${att.pageCount} ${att.pageCount === 1 ? 'page' : 'pages'} · ${formatBytes(att.sizeBytes)}`
+                  : formatBytes(att.sizeBytes)}
+              </span>
+            </div>
+          </button>
+          <button
+            type="button"
+            onClick={() => onRemove(att.id)}
+            aria-label={`Remove ${att.name}`}
+            className="rounded-md p-1 text-titanium transition hover:bg-graphite/50 hover:text-alabaster"
+          >
+            <I.CloseIcon size={14} />
+          </button>
+        </div>
+      ))}
     </div>
   )
 }
@@ -326,6 +395,7 @@ function ThreadMenu({
   onDelete: () => void
 }) {
   const [open, setOpen] = useState(false)
+  const [openUpward, setOpenUpward] = useState(false)
   const [showProjects, setShowProjects] = useState(false)
   const ref = useClickAway(() => {
     setOpen(false)
@@ -337,13 +407,13 @@ function ThreadMenu({
     <div
       ref={ref}
       className={`group relative flex items-center rounded-lg transition hover:bg-graphite/50 ${
-        open ? 'z-20 bg-graphite/50' : active ? 'bg-graphite/50' : ''
+        open ? 'z-30 bg-graphite/50' : active ? 'bg-graphite/50' : ''
       }`}
     >
       <button
         type="button"
         onClick={onOpen}
-        className="min-w-0 flex-1 truncate px-3 py-2 text-left text-sm text-titanium transition group-hover:text-alabaster"
+        className="min-w-0 flex-1 truncate py-2 pl-3 pr-1 text-left text-sm text-titanium transition group-hover:text-alabaster"
       >
         <span className="block truncate">{thread.title}</span>
         {project && (
@@ -352,18 +422,28 @@ function ThreadMenu({
       </button>
       <button
         type="button"
-        onClick={() => {
-          setOpen(!open)
+        onClick={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect()
+          setOpenUpward(typeof window !== 'undefined' && rect.bottom + 220 > window.innerHeight)
+          setOpen((v) => !v)
           setShowProjects(false)
         }}
         aria-label={`Actions for ${thread.title}`}
         aria-expanded={open}
-        className="mr-1 grid size-7 shrink-0 place-items-center rounded-md text-titanium opacity-0 transition hover:bg-graphite/80 hover:text-alabaster group-hover:opacity-100 focus:opacity-100"
+        className={`mr-1 grid size-8 shrink-0 place-items-center rounded-md text-titanium transition hover:bg-graphite/80 hover:text-alabaster lg:size-7 ${
+          open
+            ? 'opacity-100'
+            : 'opacity-100 lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100 [@media(hover:none)]:!opacity-100'
+        }`}
       >
         <I.MoreIcon size={17} />
       </button>
       {open && (
-        <div className="rise absolute right-1 top-9 z-40 w-52 rounded-xl border border-graphite/80 bg-slate p-1.5 shadow-2xl">
+        <div
+          className={`rise absolute right-0 z-40 w-[228px] rounded-xl border border-graphite/80 bg-slate p-1.5 shadow-2xl ${
+            openUpward ? 'bottom-10' : 'top-10'
+          }`}
+        >
           {showProjects ? (
             <>
               <button
@@ -371,7 +451,8 @@ function ThreadMenu({
                 onClick={() => setShowProjects(false)}
                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-bold text-titanium hover:bg-graphite hover:text-alabaster"
               >
-                <I.ChevronRight size={14} className="rotate-180" /> Choose a project
+                <I.ChevronRight size={14} className="rotate-180 shrink-0" />
+                <span className="truncate">Choose a project</span>
               </button>
               {thread.projectId && (
                 <button
@@ -380,31 +461,33 @@ function ThreadMenu({
                     onAssign(undefined)
                     setOpen(false)
                   }}
-                  className="w-full rounded-lg px-3 py-2 text-left text-sm text-alabaster hover:bg-graphite"
+                  className="w-full rounded-lg px-2.5 py-2 text-left text-[13px] text-alabaster hover:bg-graphite"
                 >
                   No project
                 </button>
               )}
               {projects.length ? (
-                projects.map((item) => (
-                  <button
-                    type="button"
-                    key={item.id}
-                    onClick={() => {
-                      onAssign(item.id)
-                      setOpen(false)
-                    }}
-                    className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm text-alabaster hover:bg-graphite"
-                  >
-                    <span className="truncate">{item.name}</span>
-                    {thread.projectId === item.id && (
-                      <I.CheckIcon size={14} className="text-gold" />
-                    )}
-                  </button>
-                ))
+                <div className="max-h-44 overflow-y-auto">
+                  {projects.map((item) => (
+                    <button
+                      type="button"
+                      key={item.id}
+                      onClick={() => {
+                        onAssign(item.id)
+                        setOpen(false)
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-[13px] text-alabaster hover:bg-graphite"
+                    >
+                      <span className="truncate">{item.name}</span>
+                      {thread.projectId === item.id && (
+                        <I.CheckIcon size={14} className="shrink-0 text-gold" />
+                      )}
+                    </button>
+                  ))}
+                </div>
               ) : (
-                <p className="px-3 py-2 text-xs leading-5 text-titanium">
-                  Create a project from the Projects tab first.
+                <p className="whitespace-normal px-2.5 py-2 text-[11px] leading-4 text-titanium">
+                  Create a project from the Projects tab below first.
                 </p>
               )}
             </>
@@ -416,17 +499,19 @@ function ThreadMenu({
                   onRename()
                   setOpen(false)
                 }}
-                className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-alabaster hover:bg-graphite"
+                className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] text-alabaster hover:bg-graphite"
               >
-                <I.EditIcon size={15} /> Rename
+                <I.EditIcon size={15} className="shrink-0" />
+                <span>Rename</span>
               </button>
               <button
                 type="button"
                 onClick={() => setShowProjects(true)}
-                className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-alabaster hover:bg-graphite"
+                className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] text-alabaster hover:bg-graphite"
               >
-                <I.FolderPlusIcon size={15} /> Add to project
-                <I.ChevronRight size={14} className="ml-auto" />
+                <I.FolderPlusIcon size={15} className="shrink-0" />
+                <span className="truncate">Add to project</span>
+                <I.ChevronRight size={14} className="ml-auto shrink-0" />
               </button>
               <button
                 type="button"
@@ -434,9 +519,10 @@ function ThreadMenu({
                   onShare()
                   setOpen(false)
                 }}
-                className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-alabaster hover:bg-graphite"
+                className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] text-alabaster hover:bg-graphite"
               >
-                <I.LinkIcon size={15} /> Share chat
+                <I.LinkIcon size={15} className="shrink-0" />
+                <span>Share chat</span>
               </button>
               <div className="my-1 border-t border-graphite/70" />
               <button
@@ -445,9 +531,10 @@ function ThreadMenu({
                   onDelete()
                   setOpen(false)
                 }}
-                className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#d98a8a] hover:bg-crimson/20"
+                className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] text-[#d98a8a] hover:bg-crimson/20"
               >
-                <I.TrashIcon size={15} /> Delete
+                <I.TrashIcon size={15} className="shrink-0" />
+                <span>Delete</span>
               </button>
             </>
           )}
@@ -457,44 +544,21 @@ function ThreadMenu({
   )
 }
 
-function compressImageFile(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onerror = () => reject(new Error('Could not read image.'))
-    reader.onload = () => {
-      const rawUrl = String(reader.result)
-      const img = new window.Image()
-      img.onerror = () => resolve(rawUrl)
-      img.onload = () => {
-        const maxSide = 1400
-        const scale = Math.min(1, maxSide / Math.max(img.width, img.height))
-        const w = Math.max(1, Math.round(img.width * scale))
-        const h = Math.max(1, Math.round(img.height * scale))
-        const canvas = document.createElement('canvas')
-        canvas.width = w
-        canvas.height = h
-        const ctx = canvas.getContext('2d')
-        if (!ctx) return resolve(rawUrl)
-        ctx.drawImage(img, 0, 0, w, h)
-        resolve(canvas.toDataURL('image/jpeg', 0.85))
-      }
-      img.src = rawUrl
-    }
-    reader.readAsDataURL(file)
-  })
-}
 
 function Composer({
   busy,
   onSend,
   onStop,
+  onOpenAttachment,
 }: {
   busy: boolean
-  onSend: (text: string, attachment?: Attachment) => void
+  onSend: (text: string, attachments: ParsedAttachment[]) => void
   onStop: () => void
+  onOpenAttachment: (att: ParsedAttachment) => void
 }) {
   const [text, setText] = useState('')
-  const [attachment, setAttachment] = useState<Attachment>()
+  const [attachments, setAttachments] = useState<ParsedAttachment[]>([])
+  const [parsingLabel, setParsingLabel] = useState('')
   const [error, setError] = useState('')
   const [listening, setListening] = useState(false)
   const [attachOpen, setAttachOpen] = useState(false)
@@ -516,19 +580,52 @@ function Composer({
     }
   }, [])
 
-  const attachPhoto = (next: Attachment) => {
-    setAttachment(next)
+  const addParsedAttachment = (next: ParsedAttachment) => {
+    setAttachments((prev) => [...prev, next].slice(0, 4))
     setError('')
     setAttachOpen(false)
-    setRecentImages((prev) => {
-      const updated = [next, ...prev.filter((item) => item.dataUrl !== next.dataUrl)].slice(0, 5)
-      try {
-        localStorage.setItem(RECENT_IMAGES_KEY, JSON.stringify(updated))
-      } catch {
-        // Ignore storage quota overflow on large images
-      }
-      return updated
-    })
+    if (next.kind === 'image' && next.imageDataUrl) {
+      const recentEntry: Attachment = { dataUrl: next.imageDataUrl, name: next.name }
+      setRecentImages((prev) => {
+        const updated = [
+          recentEntry,
+          ...prev.filter((item) => item.dataUrl !== recentEntry.dataUrl),
+        ].slice(0, 5)
+        try {
+          localStorage.setItem(RECENT_IMAGES_KEY, JSON.stringify(updated))
+        } catch {
+          // Ignore storage quota overflow on large images
+        }
+        return updated
+      })
+    }
+  }
+
+  const attachRecentPhoto = (item: Attachment) => {
+    fetch(item.dataUrl)
+      .then((r) => r.blob())
+      .then((blob) => {
+        addParsedAttachment({
+          id: uid(),
+          kind: 'image',
+          name: item.name,
+          mimeType: blob.type || 'image/jpeg',
+          sizeBytes: blob.size,
+          imageDataUrl: item.dataUrl,
+          blob,
+        })
+      })
+      .catch(() => {
+        addParsedAttachment({
+          id: uid(),
+          kind: 'image',
+          name: item.name,
+          mimeType: 'image/jpeg',
+          sizeBytes: item.dataUrl.length,
+          imageDataUrl: item.dataUrl,
+          blob: new Blob(),
+        })
+      })
   }
 
   const toggleVoice = () => {
@@ -599,55 +696,76 @@ function Composer({
     textarea.current.style.height = `${Math.min(textarea.current.scrollHeight, 180)}px`
   }, [text])
 
-  const processImageFile = (file: File) => {
-    if (
-      !['image/png', 'image/jpeg', 'image/webp'].includes(file.type) ||
-      file.size > 15 * 1024 * 1024
-    ) {
-      setError('Choose a PNG, JPEG, or WebP under 15 MB.')
-      return
+  const processSelectedFiles = async (fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList).slice(0, 4)
+    if (incoming.length === 0) return
+    setError('')
+    setAttachOpen(false)
+    for (const file of incoming) {
+      if (!isSupportedUploadFile(file)) {
+        setError('Upload images (PNG/JPEG/WebP), PDF, DOCX, or text/code files.')
+        continue
+      }
+      try {
+        setParsingLabel(`Reading ${file.name}…`)
+        const parsed = await parseClientFile(file, (msg) => setParsingLabel(msg))
+        addParsedAttachment(parsed)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : `Could not read ${file.name}.`)
+      } finally {
+        setParsingLabel('')
+      }
     }
-    void compressImageFile(file)
-      .then((dataUrl) => attachPhoto({ dataUrl, name: file.name || `image-${Date.now()}.png` }))
-      .catch(() => setError('Could not process image.'))
   }
 
-  const selectImage = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0]
+  const selectFiles = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files
+    if (files && files.length > 0) {
+      void processSelectedFiles(Array.from(files))
+    }
     event.target.value = ''
-    if (!file) return
-    processImageFile(file)
   }
 
   const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
     const items = event.clipboardData?.items
     if (!items) return
+    const files: File[] = []
     for (const item of Array.from(items)) {
-      if (item.type.startsWith('image/')) {
+      if (item.kind === 'file') {
         const file = item.getAsFile()
-        if (file) {
-          event.preventDefault()
-          processImageFile(file)
-          return
-        }
+        if (file && isSupportedUploadFile(file)) files.push(file)
       }
+    }
+    if (files.length > 0) {
+      event.preventDefault()
+      void processSelectedFiles(files)
     }
   }
 
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault()
     setDragging(false)
-    const file = event.dataTransfer?.files?.[0]
-    if (file && file.type.startsWith('image/')) {
-      processImageFile(file)
+    const files = event.dataTransfer?.files
+    if (files && files.length > 0) {
+      void processSelectedFiles(Array.from(files))
     }
   }
 
   const submit = () => {
-    if ((!text.trim() && !attachment) || busy) return
-    onSend(text.trim() || 'Describe this image.', attachment)
+    if ((!text.trim() && attachments.length === 0) || busy || Boolean(parsingLabel)) return
+    let promptText = text.trim()
+    if (!promptText && attachments.length > 0) {
+      const hasPdf = attachments.some((a) => a.kind === 'pdf')
+      const hasDoc = attachments.some((a) => a.kind === 'document')
+      promptText = hasPdf
+        ? 'Summarize and analyze the attached PDF document.'
+        : hasDoc
+          ? 'Summarize and analyze the attached file.'
+          : 'Describe this image.'
+    }
+    onSend(promptText, attachments)
     setText('')
-    setAttachment(undefined)
+    setAttachments([])
   }
 
   return (
@@ -666,8 +784,16 @@ function Composer({
           dragging ? 'border-gold ring-2 ring-gold/30' : 'border-graphite/80'
         }`}
       >
-        {attachment && (
-          <AttachmentPreview attachment={attachment} onRemove={() => setAttachment(undefined)} />
+        <AttachmentPreview
+          attachments={attachments}
+          onOpen={onOpenAttachment}
+          onRemove={(id) => setAttachments((prev) => prev.filter((item) => item.id !== id))}
+        />
+        {parsingLabel && (
+          <div className="mb-2 flex items-center gap-2 px-1 text-xs text-gold">
+            <span className="size-2 animate-pulse rounded-full bg-gold" />
+            <span>{parsingLabel}</span>
+          </div>
         )}
         <textarea
           ref={textarea}
@@ -689,8 +815,9 @@ function Composer({
             <input
               ref={fileInput}
               type="file"
-              accept="image/png,image/jpeg,image/webp"
-              onChange={selectImage}
+              multiple
+              accept="image/*,.pdf,.docx,.txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.log,.tex,.py,.js,.ts,.tsx,.jsx,.html,.css,.sql"
+              onChange={selectFiles}
               className="hidden"
             />
             <input
@@ -698,7 +825,7 @@ function Composer({
               type="file"
               accept="image/*"
               capture="environment"
-              onChange={selectImage}
+              onChange={selectFiles}
               className="hidden"
             />
             <button
@@ -737,7 +864,7 @@ function Composer({
                     className="flex items-center justify-center gap-2 rounded-xl border border-graphite/70 bg-void px-3 py-2.5 text-xs font-medium text-alabaster transition hover:bg-graphite"
                   >
                     <I.ImageIcon size={15} />
-                    <span>Upload</span>
+                    <span>Upload file / PDF</span>
                   </button>
                 </div>
                 <div className="mt-3 border-t border-graphite/60 pt-2.5">
@@ -760,7 +887,7 @@ function Composer({
                         <button
                           key={`${item.name}-${idx}`}
                           type="button"
-                          onClick={() => attachPhoto(item)}
+                          onClick={() => attachRecentPhoto(item)}
                           title={item.name}
                           className="aspect-square overflow-hidden rounded-lg border border-graphite/70 bg-void transition hover:border-gold"
                         >
@@ -803,7 +930,7 @@ function Composer({
           <button
             type="button"
             onClick={busy ? onStop : submit}
-            disabled={!busy && !text.trim() && !attachment}
+            disabled={(!busy && !text.trim() && attachments.length === 0) || Boolean(parsingLabel)}
             aria-label={busy ? 'Stop generating' : 'Send message'}
             className="grid size-9 place-items-center rounded-lg bg-gold text-[#18181b] shadow-glow transition hover:brightness-110 disabled:opacity-40 disabled:shadow-none"
           >
@@ -816,7 +943,19 @@ function Composer({
         <CameraModal
           onCapture={(dataUrl, name) => {
             setCameraOpen(false)
-            attachPhoto({ dataUrl, name })
+            void fetch(dataUrl)
+              .then((r) => r.blob())
+              .then((blob) =>
+                addParsedAttachment({
+                  id: uid(),
+                  kind: 'image',
+                  name,
+                  mimeType: 'image/jpeg',
+                  sizeBytes: blob.size,
+                  imageDataUrl: dataUrl,
+                  blob,
+                }),
+              )
           }}
           onNativeFallback={() => nativeCameraInput.current?.click()}
           onClose={() => setCameraOpen(false)}
@@ -826,9 +965,43 @@ function Composer({
   )
 }
 
+function buildDoneSummary(
+  searches?: SearchAction[],
+  pdfs?: PdfAttachment[],
+  steps?: BackendStep[],
+  hasThinking?: boolean,
+  durationMs?: number,
+): string {
+  const seconds = durationMs ? Math.max(1, Math.round(durationMs / 1000)) : null
+  const suffix = seconds ? ` (${seconds}s)` : ''
+  const usedWebSearch = Boolean(searches?.some((s) => s.tool === 'web_search' || !s.tool))
+  const usedPdf = Boolean((pdfs && pdfs.length > 0) || searches?.some((s) => s.tool === 'create_pdf'))
+  const usedDiagram = Boolean(searches?.some((s) => s.tool === 'create_diagram'))
+  const usedImage = Boolean(searches?.some((s) => s.tool === 'generate_image'))
+  const checkedData = Boolean(steps?.some((s) => s.phase === 'checking_data'))
+
+  const actions: string[] = []
+  if (checkedData) actions.push('Checked data')
+  if (usedWebSearch) actions.push('Searched the web')
+  if (usedPdf) actions.push('Created PDF')
+  if (usedDiagram) actions.push('Created diagram')
+  if (usedImage) actions.push('Generated image')
+
+  if (actions.length > 0) {
+    if (hasThinking) return `Thought & ${actions.join(', ').toLowerCase()}${suffix}`
+    return `${actions.join(' & ')}${suffix}`
+  }
+  if (hasThinking) return `Thought${seconds ? ` for ${seconds}s` : ''}`
+  return `Processed${seconds ? ` in ${seconds}s` : ''}`
+}
+
 function ActivityPreview({
   thinkingText,
   searches,
+  pdfs,
+  steps,
+  liveStatusLabel,
+  summaryLabelOverride,
   durationMs,
   active,
   open,
@@ -836,6 +1009,10 @@ function ActivityPreview({
 }: {
   thinkingText?: string
   searches?: SearchAction[]
+  pdfs?: PdfAttachment[]
+  steps?: BackendStep[]
+  liveStatusLabel?: string
+  summaryLabelOverride?: string
   durationMs?: number
   active?: boolean
   open?: boolean
@@ -847,20 +1024,24 @@ function ActivityPreview({
 
   const hasSearches = Boolean(searches && searches.length > 0)
   const hasThinking = Boolean(thinkingText && thinkingText.trim().length > 0)
-  if (!active && !hasSearches && !hasThinking) return null
+  const hasSteps = Boolean(steps && steps.length > 0)
+  if (!active && !hasSearches && !hasThinking && !hasSteps) return null
 
-  const isSearching = Boolean(active && searches?.some((item) => item.status === 'searching'))
-  const seconds = durationMs ? Math.max(1, Math.round(durationMs / 1000)) : null
+  const activeTool = active ? searches?.find((item) => item.status === 'searching')?.tool : undefined
+  const activeToolLabel =
+    activeTool === 'create_pdf'
+      ? 'Creating PDF…'
+      : activeTool === 'create_diagram'
+        ? 'Creating diagram…'
+        : activeTool === 'generate_image'
+          ? 'Generating image…'
+          : activeTool === 'web_search'
+            ? 'Searching the web…'
+            : undefined
 
   const summaryLabel = active
-    ? isSearching
-      ? 'Searching the web…'
-      : 'Thinking…'
-    : hasSearches && hasThinking
-      ? `Thought & searched${seconds ? ` (${seconds}s)` : ''}`
-      : hasSearches
-        ? `Searched the web${seconds ? ` (${seconds}s)` : ''}`
-        : `Thought${seconds ? ` for ${seconds}s` : ''}`
+    ? activeToolLabel || liveStatusLabel || 'Thinking…'
+    : summaryLabelOverride || buildDoneSummary(searches, pdfs, steps, hasThinking, durationMs)
 
   return (
     <div className="rise max-w-xl">
@@ -870,6 +1051,7 @@ function ActivityPreview({
         aria-expanded={expanded}
         className="inline-flex items-center gap-1.5 py-0.5 text-left text-[13px] text-titanium transition hover:text-alabaster"
       >
+        {active && <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-gold" />}
         <span>{summaryLabel}</span>
         <I.ChevronDown
           size={14}
@@ -878,14 +1060,41 @@ function ActivityPreview({
       </button>
       {expanded && (
         <div className="mt-2 space-y-2.5 border-l border-titanium/25 pl-3 text-xs leading-relaxed text-titanium">
+          {hasSteps && (
+            <div className="space-y-1">
+              {steps!.map((step, idx) => (
+                <div key={`${step.phase}-${idx}`} className="flex items-start gap-2">
+                  <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-gold/80" />
+                  <div className="min-w-0">
+                    <span className="font-medium text-alabaster/90">{step.label}</span>
+                    {step.detail ? (
+                      <span className="ml-1.5 text-titanium/85">— {step.detail}</span>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
           {hasSearches && (
             <div className="space-y-2">
               {searches!.map((search, idx) => (
                 <div key={`${search.query}-${idx}`} className="space-y-1">
                   <div className="text-titanium/90">
-                    {search.status === 'searching'
-                      ? `Searching: "${search.query}"…`
-                      : `Searched: "${search.query}"`}
+                    {search.tool === 'create_pdf'
+                      ? search.status === 'searching'
+                        ? `Creating PDF: "${search.query}"…`
+                        : `Created PDF: "${search.query}"`
+                      : search.tool === 'create_diagram'
+                        ? search.status === 'searching'
+                          ? `Creating diagram: "${search.query}"…`
+                          : `Created diagram: "${search.query}"`
+                        : search.tool === 'generate_image'
+                          ? search.status === 'searching'
+                            ? `Generating image: "${search.query}"…`
+                            : `Generated image: "${search.query}"`
+                          : search.status === 'searching'
+                            ? `Searching: "${search.query}"…`
+                            : `Searched: "${search.query}"`}
                   </div>
                   {search.results.length > 0 && (
                     <ul className="space-y-1 pl-2">
@@ -913,8 +1122,8 @@ function ActivityPreview({
             </div>
           )}
           {hasThinking && <div className="whitespace-pre-wrap">{thinkingText!.trim()}</div>}
-          {active && !hasSearches && !hasThinking && (
-            <div className="text-titanium/70">Waiting for model output…</div>
+          {active && !hasSteps && !hasSearches && !hasThinking && (
+            <div className="text-titanium/70">Connecting to backend…</div>
           )}
         </div>
       )}
@@ -1028,10 +1237,12 @@ function UserBubble({
   message,
   disabled,
   onSaveEdit,
+  onOpenViewer,
 }: {
   message: Message
   disabled: boolean
   onSaveEdit: (nextText: string) => void
+  onOpenViewer: (item: ViewerItem) => void
 }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(message.text)
@@ -1046,6 +1257,22 @@ function UserBubble({
     }
   }
 
+  const imageAttachments =
+    message.attachments?.filter((a) => a.kind === 'image') ??
+    (message.imageDataUrl || message.imageName
+      ? [
+          {
+            id: message.id,
+            kind: 'image' as const,
+            name: message.imageName || 'Attached image',
+            mimeType: 'image/jpeg',
+            sizeBytes: 0,
+            imageDataUrl: message.imageDataUrl,
+          },
+        ]
+      : [])
+  const docAttachments = message.attachments?.filter((a) => a.kind !== 'image') ?? []
+
   return (
     <div
       className="group rise flex flex-col items-end"
@@ -1057,26 +1284,94 @@ function UserBubble({
       onTouchEnd={clearHold}
     >
       <div className="max-w-[85%] rounded-2xl bg-slate px-4 py-3 text-[15px] leading-6 text-alabaster ring-1 ring-graphite/80">
-        {message.imageDataUrl ? (
-          <div className="relative mb-3 size-24 overflow-hidden rounded-xl border border-graphite/80 bg-graphite">
-            <Image
-              src={message.imageDataUrl}
-              alt={
-                message.imageName ? `Attached image: ${message.imageName}` : 'Attached image'
-              }
-              fill
-              unoptimized
-              sizes="96px"
-              className="object-cover"
-            />
+        {imageAttachments.length > 0 && (
+          <div className="mb-3 flex flex-wrap gap-2">
+            {imageAttachments.map((att) =>
+              att.imageDataUrl ? (
+                <button
+                  key={att.id}
+                  type="button"
+                  onClick={() =>
+                    onOpenViewer({
+                      kind: 'image',
+                      name: att.name,
+                      src: att.imageDataUrl,
+                      mediaId: att.id,
+                      sizeBytes: att.sizeBytes,
+                    })
+                  }
+                  title={`Open ${att.name}`}
+                  className="group/img relative size-24 overflow-hidden rounded-xl border border-graphite/80 bg-graphite transition hover:border-gold"
+                >
+                  <Image
+                    src={att.imageDataUrl}
+                    alt={`Attached image: ${att.name}`}
+                    fill
+                    unoptimized
+                    sizes="96px"
+                    className="object-cover transition group-hover/img:scale-105"
+                  />
+                  <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/60 px-1.5 py-0.5 text-[10px] font-medium text-white opacity-0 transition group-hover/img:opacity-100">
+                    Open
+                  </span>
+                </button>
+              ) : (
+                <button
+                  key={att.id}
+                  type="button"
+                  onClick={() =>
+                    onOpenViewer({
+                      kind: 'image',
+                      name: att.name,
+                      mediaId: att.id,
+                      sizeBytes: att.sizeBytes,
+                    })
+                  }
+                  className="flex items-center gap-2 rounded-xl border border-graphite/80 bg-obsidian px-3 py-2 text-xs font-medium text-alabaster transition hover:border-gold"
+                >
+                  <I.ImageIcon size={14} className="text-gold" />
+                  <span className="max-w-44 truncate">{att.name}</span>
+                </button>
+              ),
+            )}
           </div>
-        ) : (
-          message.imageName && (
-            <div className="mb-2 flex items-center gap-2 text-xs text-gold">
-              <I.PaperclipIcon size={13} />
-              {message.imageName}
-            </div>
-          )
+        )}
+        {docAttachments.length > 0 && (
+          <div className="mb-3 flex flex-wrap gap-2">
+            {docAttachments.map((att) => (
+              <button
+                key={att.id}
+                type="button"
+                onClick={() =>
+                  onOpenViewer({
+                    kind: att.kind,
+                    name: att.name,
+                    mediaId: att.id,
+                    textContent: att.textContent,
+                    pageCount: att.pageCount,
+                    sizeBytes: att.sizeBytes,
+                  })
+                }
+                title={`Open ${att.name}`}
+                className="flex items-center gap-2.5 rounded-xl border border-graphite/80 bg-obsidian px-3 py-2 text-left text-xs transition hover:border-gold"
+              >
+                <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-gold/15 text-gold">
+                  <I.FileIcon size={15} />
+                </span>
+                <div className="min-w-0">
+                  <span className="block max-w-48 truncate font-medium text-alabaster">
+                    {att.name}
+                  </span>
+                  <span className="block text-[10px] text-titanium">
+                    {att.kind === 'pdf' && att.pageCount
+                      ? `PDF · ${att.pageCount} ${att.pageCount === 1 ? 'page' : 'pages'}`
+                      : 'Document'}
+                    {att.sizeBytes ? ` · ${formatBytes(att.sizeBytes)}` : ''} · Tap to open
+                  </span>
+                </div>
+              </button>
+            ))}
+          </div>
         )}
         {editing ? (
           <div className="min-w-[220px] space-y-2 sm:min-w-[320px]">
@@ -1156,8 +1451,14 @@ function UserBubble({
   )
 }
 
-function MessageText({ text }: { text: string }) {
-  return <RichMessage text={text} />
+function MessageText({
+  text,
+  onOpenImage,
+}: {
+  text: string
+  onOpenImage?: (src: string, alt: string) => void
+}) {
+  return <RichMessage text={text} onOpenImage={onOpenImage} />
 }
 
 function Actions({ text, onRegenerate }: { text: string; onRegenerate?: () => void }) {
@@ -1245,6 +1546,190 @@ function Actions({ text, onRegenerate }: { text: string; onRegenerate?: () => vo
   )
 }
 
+function MediaViewerModal({
+  item,
+  onClose,
+}: {
+  item: ViewerItem
+  onClose: () => void
+}) {
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [pdfTab, setPdfTab] = useState<'preview' | 'text'>('preview')
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  useEffect(() => {
+    let revokedUrl: string | null = null
+    let cancelled = false
+
+    async function resolveSource() {
+      if (item.src) {
+        if (item.src.startsWith('data:')) {
+          const blobUrl = dataUrlToBlobUrl(item.src)
+          if (blobUrl) {
+            revokedUrl = blobUrl
+            setResolvedUrl(blobUrl)
+            return
+          }
+        }
+        setResolvedUrl(item.src)
+        return
+      }
+      if (item.mediaId) {
+        setLoading(true)
+        const blob = await getMediaBlob(item.mediaId)
+        if (!cancelled && blob) {
+          const blobUrl = URL.createObjectURL(blob)
+          revokedUrl = blobUrl
+          setResolvedUrl(blobUrl)
+        }
+        if (!cancelled) setLoading(false)
+      }
+    }
+
+    setResolvedUrl(null)
+    void resolveSource()
+    return () => {
+      cancelled = true
+      if (revokedUrl) URL.revokeObjectURL(revokedUrl)
+    }
+  }, [item])
+
+  const openUrl = resolvedUrl ?? (item.src && !item.src.startsWith('data:') ? item.src : null)
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 sm:p-5"
+      role="dialog"
+      aria-modal="true"
+      aria-label={item.name}
+    >
+      <button
+        type="button"
+        className="absolute inset-0 cursor-default"
+        onClick={onClose}
+        aria-label="Close viewer"
+      />
+      <div className="rise relative flex max-h-[90dvh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-graphite/80 bg-slate shadow-2xl">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-graphite/70 px-4 py-3">
+          <div className="min-w-0 flex-1">
+            <h2 className="truncate text-sm font-bold text-alabaster sm:text-base">{item.name}</h2>
+            {(item.pageCount || item.sizeBytes) && (
+              <p className="text-[11px] text-titanium">
+                {item.kind === 'pdf' && item.pageCount
+                  ? `${item.pageCount} ${item.pageCount === 1 ? 'page' : 'pages'}`
+                  : item.kind.toUpperCase()}
+                {item.sizeBytes ? ` · ${formatBytes(item.sizeBytes)}` : ''}
+              </p>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {item.kind === 'pdf' && item.textContent && (
+              <div className="flex items-center rounded-lg border border-graphite/70 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setPdfTab('preview')}
+                  className={`rounded-md px-2 py-1 ${
+                    pdfTab === 'preview' ? 'bg-gold font-bold text-[#18181b]' : 'text-titanium'
+                  }`}
+                >
+                  PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPdfTab('text')}
+                  className={`rounded-md px-2 py-1 ${
+                    pdfTab === 'text' ? 'bg-gold font-bold text-[#18181b]' : 'text-titanium'
+                  }`}
+                >
+                  Text
+                </button>
+              </div>
+            )}
+            {openUrl && (
+              <>
+                <a
+                  href={openUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="rounded-lg border border-graphite/70 bg-void px-3 py-1.5 text-xs font-medium text-alabaster transition hover:bg-graphite"
+                >
+                  Open in tab
+                </a>
+                <a
+                  href={openUrl}
+                  download={item.name}
+                  className="rounded-lg bg-gold px-3 py-1.5 text-xs font-bold text-[#18181b] transition hover:brightness-105"
+                >
+                  Download
+                </a>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close"
+              className="rounded-lg p-1.5 text-titanium hover:bg-graphite/50 hover:text-alabaster"
+            >
+              <I.CloseIcon size={18} />
+            </button>
+          </div>
+        </div>
+        <div className="min-h-0 flex-1 overflow-auto p-3 sm:p-4">
+          {loading ? (
+            <div className="grid h-64 place-items-center text-sm text-titanium">Loading file…</div>
+          ) : item.kind === 'image' ? (
+            openUrl ? (
+              <div className="flex items-center justify-center">
+                <img
+                  src={openUrl}
+                  alt={item.name}
+                  className="max-h-[74dvh] w-auto max-w-full rounded-xl object-contain"
+                />
+              </div>
+            ) : (
+              <div className="grid h-52 place-items-center text-center text-sm text-titanium">
+                Image preview is no longer stored in browser cache.
+              </div>
+            )
+          ) : item.kind === 'pdf' ? (
+            pdfTab === 'text' && item.textContent ? (
+              <pre className="whitespace-pre-wrap break-words rounded-xl bg-obsidian p-4 font-mono text-xs leading-6 text-alabaster">
+                {item.textContent}
+              </pre>
+            ) : openUrl ? (
+              <iframe
+                title={item.name}
+                src={openUrl}
+                className="h-[68dvh] w-full rounded-xl border border-graphite/60 bg-white"
+              />
+            ) : item.textContent ? (
+              <pre className="whitespace-pre-wrap break-words rounded-xl bg-obsidian p-4 font-mono text-xs leading-6 text-alabaster">
+                {item.textContent}
+              </pre>
+            ) : (
+              <div className="grid h-52 place-items-center text-center text-sm text-titanium">
+                PDF preview is unavailable.
+              </div>
+            )
+          ) : (
+            <pre className="whitespace-pre-wrap break-words rounded-xl bg-obsidian p-4 font-mono text-xs leading-6 text-alabaster">
+              {item.textContent || 'No text content available.'}
+            </pre>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function Modal({
   title,
   children,
@@ -1302,6 +1787,9 @@ export function ChatApp() {
   const [liveThinking, setLiveThinking] = useState('')
   const [liveSearches, setLiveSearches] = useState<SearchAction[]>([])
   const [livePdfs, setLivePdfs] = useState<PdfAttachment[]>([])
+  const [liveSteps, setLiveSteps] = useState<BackendStep[]>([])
+  const [liveStatusLabel, setLiveStatusLabel] = useState('')
+  const [viewerItem, setViewerItem] = useState<ViewerItem | null>(null)
   const [activityOpen, setActivityOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [collapsed, setCollapsed] = useState(true)
@@ -1397,7 +1885,24 @@ export function ChatApp() {
     try {
       const lightweightThreads = threads.slice(0, 20).map((thread) => ({
         ...thread,
-        messages: thread.messages.map(({ imageDataUrl: _imageDataUrl, ...message }) => message),
+        messages: thread.messages.map(({ imageDataUrl: _imageDataUrl, attachments, ...message }) => ({
+          ...message,
+          ...(attachments && attachments.length > 0
+            ? {
+                attachments: attachments.map(
+                  ({
+                    imageDataUrl: _img,
+                    scannedPageImages: _pages,
+                    textContent,
+                    ...rest
+                  }) => ({
+                    ...rest,
+                    ...(textContent ? { textContent: textContent.slice(0, 4000) } : {}),
+                  }),
+                ),
+              }
+            : {}),
+        })),
       }))
       localStorage.setItem(STORAGE_KEY, JSON.stringify(lightweightThreads))
     } catch {
@@ -1460,6 +1965,8 @@ export function ChatApp() {
     setLiveThinking('')
     setLiveSearches([])
     setLivePdfs([])
+    setLiveSteps([])
+    setLiveStatusLabel('Preparing request…')
     setActivityOpen(false)
     const startedAt = Date.now()
     const controller = new AbortController()
@@ -1468,7 +1975,76 @@ export function ChatApp() {
     let thinkingText = ''
     let searches: SearchAction[] = []
     let pdfs: PdfAttachment[] = []
+    let steps: BackendStep[] = []
     const assetOverrides = new Map<string, string>()
+
+    const buildPayloadMessages = () => {
+      type PayloadMsg = {
+        role: 'user' | 'assistant'
+        text: string
+        imageDataUrl?: string
+        imageDataUrls?: string[]
+        documents?: Array<{
+          name: string
+          kind: 'pdf' | 'document'
+          pageCount?: number
+          sizeBytes?: number
+          textContent: string
+          truncated?: boolean
+        }>
+      }
+      const mapped: PayloadMsg[] = baseMessages.map((msg, idx) => {
+        const isLatest = idx === baseMessages.length - 1
+        const msgImages: string[] = []
+        if (msg.imageDataUrl) msgImages.push(msg.imageDataUrl)
+        if (msg.attachments) {
+          for (const att of msg.attachments) {
+            if (att.imageDataUrl && !msgImages.includes(att.imageDataUrl)) {
+              msgImages.push(att.imageDataUrl)
+            }
+            if (att.scannedPageImages) {
+              for (const pg of att.scannedPageImages) {
+                if (!msgImages.includes(pg)) msgImages.push(pg)
+              }
+            }
+          }
+        }
+        const documents = msg.attachments
+          ?.filter((att) => att.kind !== 'image' && att.textContent)
+          .map((att) => ({
+            name: att.name,
+            kind: att.kind === 'pdf' ? ('pdf' as const) : ('document' as const),
+            pageCount: att.pageCount,
+            sizeBytes: att.sizeBytes,
+            textContent: att.textContent!,
+            truncated: att.truncated,
+          }))
+
+        return {
+          role: msg.role,
+          text: msg.text,
+          ...(isLatest && msgImages.length > 0
+            ? { imageDataUrl: msgImages[0], imageDataUrls: msgImages.slice(0, 4) }
+            : !isLatest && msgImages.length > 0
+              ? { imageDataUrl: msgImages[0] }
+              : {}),
+          ...(documents && documents.length > 0 ? { documents } : {}),
+        }
+      })
+
+      // Ensure payload stays safely under Vercel's 4.5 MB request body limit
+      const serializedSize = () => JSON.stringify(mapped).length
+      if (serializedSize() > 3_400_000) {
+        for (let i = 0; i < mapped.length - 1; i++) {
+          if (mapped[i].imageDataUrl || mapped[i].imageDataUrls) {
+            delete mapped[i].imageDataUrl
+            delete mapped[i].imageDataUrls
+            if (serializedSize() <= 3_400_000) break
+          }
+        }
+      }
+      return mapped
+    }
 
     const rewriteAssetLinks = (input: string) => {
       let out = input
@@ -1499,17 +2075,22 @@ export function ChatApp() {
           model,
           reasoningEffort: thinkingEffort,
           memoryContext,
-          messages: baseMessages.map(({ role, text, imageDataUrl }) => ({
-            role,
-            text,
-            imageDataUrl,
-          })),
+          messages: buildPayloadMessages(),
         }),
         signal: controller.signal,
       })
       if (!response.ok || !response.body) {
-        const data = (await response.json().catch(() => null)) as { error?: string } | null
-        throw new Error(data?.error ?? 'Julius could not answer. Please try again.')
+        const rawErr = await response.text().catch(() => '')
+        let parsedErr: string | undefined
+        try {
+          parsedErr = (JSON.parse(rawErr) as { error?: string }).error
+        } catch {
+          // Non-JSON proxy/platform error
+        }
+        if (response.status === 413) {
+          throw new Error('Attached files are too large for one request. Try fewer images or a smaller chat.')
+        }
+        throw new Error(parsedErr || rawErr.slice(0, 160) || 'Julius could not answer. Please try again.')
       }
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
@@ -1531,6 +2112,9 @@ export function ChatApp() {
         let event: {
           type?: string
           text?: string
+          phase?: string
+          label?: string
+          detail?: string
           tool?: string
           query?: string
           results?: SearchHit[]
@@ -1548,6 +2132,24 @@ export function ChatApp() {
         }
         if (event.type === 'ping') {
           return
+        } else if (event.type === 'status' && event.label) {
+          setLiveStatusLabel(event.label)
+          const nextStep: BackendStep = {
+            phase: event.phase || 'status',
+            label: event.label,
+            detail: event.detail,
+          }
+          const lastStep = steps[steps.length - 1]
+          if (
+            lastStep &&
+            lastStep.phase === nextStep.phase &&
+            lastStep.label === nextStep.label
+          ) {
+            steps = [...steps.slice(0, -1), nextStep]
+          } else {
+            steps = [...steps, nextStep]
+          }
+          setLiveSteps(steps)
         } else if (event.type === 'file_asset' && event.url && event.dataUrl) {
           const blob = dataUrlToBlobUrl(event.dataUrl)
           if (blob) assetOverrides.set(event.url, blob)
@@ -1617,7 +2219,16 @@ export function ChatApp() {
       if (buffer.trim()) processClientLine(buffer)
       if (!answer.trim()) throw new Error('The model returned an empty response. Please retry.')
       const durationMs = Date.now() - startedAt
-      const hasActivity = Boolean(thinkingText.trim() || searches.length > 0 || pdfs.length > 0)
+      const hasActivity = Boolean(
+        thinkingText.trim() || searches.length > 0 || pdfs.length > 0 || steps.length > 0,
+      )
+      const summaryLabel = buildDoneSummary(
+        searches,
+        pdfs,
+        steps,
+        Boolean(thinkingText.trim()),
+        durationMs,
+      )
       nextMessages = [
         ...baseMessages,
         {
@@ -1628,6 +2239,8 @@ export function ChatApp() {
                 thinkingText: thinkingText.trim() || undefined,
                 searches: searches.length > 0 ? searches : undefined,
                 pdfs: pdfs.length > 0 ? pdfs : undefined,
+                steps: steps.length > 0 ? steps : undefined,
+                summaryLabel,
                 durationMs,
               }
             : undefined,
@@ -1661,7 +2274,16 @@ export function ChatApp() {
       } else if (answer.trim()) {
         // Keep partial response if stream ended mid-way
         const durationMs = Date.now() - startedAt
-        const hasActivity = Boolean(thinkingText.trim() || searches.length > 0 || pdfs.length > 0)
+        const hasActivity = Boolean(
+          thinkingText.trim() || searches.length > 0 || pdfs.length > 0 || steps.length > 0,
+        )
+        const summaryLabel = buildDoneSummary(
+          searches,
+          pdfs,
+          steps,
+          Boolean(thinkingText.trim()),
+          durationMs,
+        )
         nextMessages = [
           ...baseMessages,
           {
@@ -1672,6 +2294,8 @@ export function ChatApp() {
                   thinkingText: thinkingText.trim() || undefined,
                   searches: searches.length > 0 ? searches : undefined,
                   pdfs: pdfs.length > 0 ? pdfs : undefined,
+                  steps: steps.length > 0 ? steps : undefined,
+                  summaryLabel,
                   durationMs,
                 }
               : undefined,
@@ -1696,19 +2320,42 @@ export function ChatApp() {
       setLiveThinking('')
       setLiveSearches([])
       setLivePdfs([])
+      setLiveSteps([])
+      setLiveStatusLabel('')
       aborter.current = null
     }
   }
 
-  const send = (text: string, attachment?: Attachment) => {
+  const openParsedAttachment = (att: ParsedAttachment) => {
+    setViewerItem({
+      kind: att.kind,
+      name: att.name,
+      src: att.imageDataUrl ?? URL.createObjectURL(att.blob),
+      textContent: att.textContent,
+      pageCount: att.pageCount,
+      sizeBytes: att.sizeBytes,
+    })
+  }
+
+  const send = (text: string, incomingAttachments: ParsedAttachment[] = []) => {
     stickToBottom.current = true
     setShowScrollBottom(false)
+    for (const att of incomingAttachments) {
+      if (att.blob && att.blob.size > 0) {
+        void saveMediaBlob(att.id, att.blob)
+      }
+    }
+    const primaryImage = incomingAttachments.find((a) => a.kind === 'image')
+    const messageAttachments: MessageAttachment[] = incomingAttachments.map(
+      ({ blob: _blob, ...rest }) => rest,
+    )
     const userMessage: Message = {
       id: uid(),
       role: 'user',
       text,
-      imageDataUrl: attachment?.dataUrl,
-      imageName: attachment?.name,
+      imageDataUrl: primaryImage?.imageDataUrl,
+      imageName: incomingAttachments[0]?.name,
+      attachments: messageAttachments.length > 0 ? messageAttachments : undefined,
     }
     let threadId = currentThread
     if (!threadId) {
@@ -2053,7 +2700,12 @@ export function ChatApp() {
                 <JuliusBrand large />
               </div>
               <div className="w-full">
-                <Composer busy={busy} onSend={send} onStop={() => aborter.current?.abort()} />
+                <Composer
+                  busy={busy}
+                  onSend={send}
+                  onStop={() => aborter.current?.abort()}
+                  onOpenAttachment={openParsedAttachment}
+                />
               </div>
             </div>
           </section>
@@ -2071,6 +2723,7 @@ export function ChatApp() {
                       key={message.id}
                       message={message}
                       disabled={busy}
+                      onOpenViewer={setViewerItem}
                       onSaveEdit={(nextText) => {
                         if (!currentThread || busy) return
                         const updated = [
@@ -2091,6 +2744,9 @@ export function ChatApp() {
                               active
                               thinkingText={liveThinking}
                               searches={liveSearches}
+                              pdfs={livePdfs}
+                              steps={liveSteps}
+                              liveStatusLabel={liveStatusLabel}
                               open={activityOpen}
                               onToggle={() => setActivityOpen((current) => !current)}
                             />
@@ -2105,6 +2761,9 @@ export function ChatApp() {
                               <ActivityPreview
                                 thinkingText={message.activity.thinkingText}
                                 searches={message.activity.searches}
+                                pdfs={message.activity.pdfs}
+                                steps={message.activity.steps}
+                                summaryLabelOverride={message.activity.summaryLabel}
                                 durationMs={message.activity.durationMs}
                               />
                             </div>
@@ -2114,7 +2773,12 @@ export function ChatApp() {
                         )
                       )}
                       {message.text ? (
-                        <MessageText text={message.text} />
+                        <MessageText
+                          text={message.text}
+                          onOpenImage={(src, alt) =>
+                            setViewerItem({ kind: 'image', name: alt, src })
+                          }
+                        />
                       ) : busy ? null : (
                         <p className="text-titanium">No response received.</p>
                       )}
@@ -2148,7 +2812,12 @@ export function ChatApp() {
                 </button>
               )}
               <div className="mx-auto max-w-[740px]">
-                <Composer busy={busy} onSend={send} onStop={() => aborter.current?.abort()} />
+                <Composer
+                  busy={busy}
+                  onSend={send}
+                  onStop={() => aborter.current?.abort()}
+                  onOpenAttachment={openParsedAttachment}
+                />
                 <p className="mt-2 text-center text-[11px] text-titanium/70">
                   Julius can make mistakes. Verify important information.
                 </p>
@@ -2160,7 +2829,7 @@ export function ChatApp() {
 
       {modal === 'projects' && (
         <Modal large title="Projects" onClose={() => setModal(null)}>
-          <div className="mt-5 grid h-[min(70vh,620px)] min-h-[480px] gap-5 sm:grid-cols-[220px_1fr]">
+          <div className="mt-5 grid max-h-[75dvh] gap-5 overflow-y-auto sm:h-[min(70vh,620px)] sm:grid-cols-[220px_1fr] sm:overflow-hidden">
             <aside className="flex flex-col border-graphite/70 sm:border-r sm:pr-4">
               <nav className="space-y-1" aria-label="Project tabs">
                 <button
@@ -2606,6 +3275,7 @@ export function ChatApp() {
                         setMessages([])
                         setCurrentThread(null)
                         localStorage.removeItem(STORAGE_KEY)
+                        void clearAllMediaBlobs()
                         if (window.location.hash.startsWith('#share=')) {
                           window.history.replaceState(
                             null,
@@ -2626,6 +3296,9 @@ export function ChatApp() {
             </div>
           </div>
         </Modal>
+      )}
+      {viewerItem && (
+        <MediaViewerModal item={viewerItem} onClose={() => setViewerItem(null)} />
       )}
       {toast && (
         <div className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-full bg-alabaster px-4 py-2 text-sm text-obsidian shadow-xl">
