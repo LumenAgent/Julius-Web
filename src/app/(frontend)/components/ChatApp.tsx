@@ -20,6 +20,7 @@ import {
   isSupportedUploadFile,
   parseClientFile,
   type ParsedAttachment,
+  type PdfTextSpan,
 } from '@/lib/file-parser'
 import { clearAllMediaBlobs, getMediaBlob, saveMediaBlob } from '@/lib/media-store'
 import * as I from './icons'
@@ -62,6 +63,8 @@ type MessageAttachment = {
   pageCount?: number
   imageDataUrl?: string
   scannedPageImages?: string[]
+  pdfBase64?: string
+  textSpans?: PdfTextSpan[]
   textContent?: string
   truncated?: boolean
 }
@@ -1963,6 +1966,8 @@ export function ChatApp() {
                   ({
                     imageDataUrl: _img,
                     scannedPageImages: _pages,
+                    pdfBase64: _pdfB64,
+                    textSpans: _spans,
                     textContent,
                     ...rest
                   }) => ({
@@ -2060,6 +2065,8 @@ export function ChatApp() {
           pageCount?: number
           sizeBytes?: number
           textContent: string
+          pdfBase64?: string
+          textSpans?: PdfTextSpan[]
           truncated?: boolean
         }>
       }
@@ -2087,6 +2094,8 @@ export function ChatApp() {
             pageCount: att.pageCount,
             sizeBytes: att.sizeBytes,
             textContent: att.textContent!,
+            ...(isLatest && att.pdfBase64 ? { pdfBase64: att.pdfBase64 } : {}),
+            ...(isLatest && att.textSpans ? { textSpans: att.textSpans } : {}),
             truncated: att.truncated,
           }))
 

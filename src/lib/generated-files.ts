@@ -2,7 +2,9 @@ import fs from 'fs/promises'
 import os from 'os'
 import path from 'path'
 import crypto from 'crypto'
+import vm from 'vm'
 import { jsPDF } from 'jspdf'
+import { PDFDocument, StandardFonts, degrees, rgb } from 'pdf-lib'
 import sharp from 'sharp'
 import { mathjax } from 'mathjax-full/js/mathjax.js'
 import { TeX } from 'mathjax-full/js/input/tex.js'
@@ -557,6 +559,271 @@ export async function createPdfFile(input: {
     equationCount,
     diagramCount,
     charCount: totalChars,
+    dataUrl: `data:application/pdf;base64,${pdfBuffer.toString('base64')}`,
+  }
+}
+
+export type PdfTextSpanInput = {
+  page: number
+  str: string
+  x: number
+  y: number
+  width: number
+  height: number
+  pageWidth: number
+  pageHeight: number
+}
+
+export type PdfBoxReplacement = {
+  page?: number
+  xPercent: number
+  yPercent: number
+  widthPercent: number
+  heightPercent: number
+  text: string
+  fontSize?: number
+  bold?: boolean
+  align?: 'left' | 'center'
+}
+
+export async function editPdfFile(input: {
+  pdfBase64: string
+  filename?: string
+  findText?: string
+  replaceText?: string
+  textSpans?: PdfTextSpanInput[]
+  replacements?: PdfBoxReplacement[]
+}): Promise<{
+  storedName: string
+  displayName: string
+  pageCount: number
+  editsApplied: number
+  dataUrl: string
+}> {
+  const dir = await ensureDir()
+  const rawBytes = Buffer.from(input.pdfBase64, 'base64')
+  const pdfDoc = await PDFDocument.load(rawBytes, { ignoreEncryption: true })
+  const pages = pdfDoc.getPages()
+  const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica)
+  const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
+
+  let editsApplied = 0
+
+  // 1. Exact text-span matching (for vector/selectable-text PDFs)
+  const query = (input.findText ?? '').trim().toLowerCase()
+  if (query && input.replaceText !== undefined && input.textSpans && input.textSpans.length > 0) {
+    for (const span of input.textSpans) {
+      if (!span.str.toLowerCase().includes(query)) continue
+      const pageIdx = span.page - 1
+      const page = pages[pageIdx]
+      if (!page) continue
+
+      const { width: actualW, height: actualH } = page.getSize()
+      const sx = span.pageWidth > 0 ? actualW / span.pageWidth : 1
+      const sy = span.pageHeight > 0 ? actualH / span.pageHeight : 1
+
+      const boxX = span.x * sx
+      const boxY = span.y * sy
+      const boxW = span.width * sx
+      const boxH = span.height * sy
+
+      const padX = 2
+      const padY = 2
+      page.drawRectangle({
+        x: Math.max(0, boxX - padX),
+        y: Math.max(0, boxY - padY),
+        width: boxW + padX * 2,
+        height: boxH + padY * 2,
+        color: rgb(1, 1, 1),
+      })
+
+      const replacedStr = span.str.replace(
+        new RegExp(input.findText!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'),
+        input.replaceText,
+      )
+      const fontSize = Math.max(7, Math.min(28, boxH * 0.92))
+      const textWidth = helvetica.widthOfTextAtSize(replacedStr, fontSize)
+      const drawX = boxW > textWidth ? boxX + (boxW - textWidth) / 2 : boxX
+      page.drawText(replacedStr, {
+        x: drawX,
+        y: boxY + boxH * 0.15,
+        size: fontSize,
+        font: helvetica,
+        color: rgb(0.08, 0.08, 0.1),
+      })
+      editsApplied++
+    }
+  }
+
+  // 2. Coordinate box replacements (works for scanned/image PDFs and explicit regions)
+  for (const rep of input.replacements ?? []) {
+    const targetPages =
+      typeof rep.page === 'number' && rep.page >= 1 && rep.page <= pages.length
+        ? [pages[rep.page - 1]]
+        : pages
+
+    for (const page of targetPages) {
+      const { width: pageW, height: pageH } = page.getSize()
+      const x = (Math.max(0, Math.min(100, rep.xPercent)) / 100) * pageW
+      const w = (Math.max(1, Math.min(100, rep.widthPercent)) / 100) * pageW
+      const h = (Math.max(1, Math.min(100, rep.heightPercent)) / 100) * pageH
+      const y = pageH * (1 - (Math.max(0, Math.min(100, rep.yPercent)) + Math.max(1, rep.heightPercent)) / 100)
+
+      page.drawRectangle({
+        x,
+        y: Math.max(0, y),
+        width: w,
+        height: h,
+        color: rgb(1, 1, 1),
+      })
+
+      const font = rep.bold ? helveticaBold : helvetica
+      let fontSize = rep.fontSize ?? Math.max(8, Math.min(18, h * 0.55))
+      let textW = font.widthOfTextAtSize(rep.text, fontSize)
+      while (textW > w - 6 && fontSize > 6) {
+        fontSize -= 0.5
+        textW = font.widthOfTextAtSize(rep.text, fontSize)
+      }
+      const drawX = rep.align === 'left' ? x + 4 : x + Math.max(2, (w - textW) / 2)
+      const drawY = Math.max(2, y + (h - fontSize) / 2 + fontSize * 0.12)
+
+      page.drawText(rep.text, {
+        x: drawX,
+        y: drawY,
+        size: fontSize,
+        font,
+        color: rgb(0.08, 0.08, 0.1),
+      })
+      editsApplied++
+    }
+  }
+
+  if (editsApplied === 0) {
+    throw new Error(
+      'No matching text or target region was edited. Provide valid findText or explicit percentage box replacements.',
+    )
+  }
+
+  const outBytes = Buffer.from(await pdfDoc.save())
+  const baseSlug =
+    (input.filename || 'edited-document')
+      .toLowerCase()
+      .replace(/\.pdf$/i, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 40) || 'edited-document'
+
+  const storedName = `${baseSlug}-${crypto.randomUUID().slice(0, 6)}.pdf`
+  const displayName = `${baseSlug}.pdf`
+  await fs.writeFile(path.join(dir, storedName), outBytes)
+
+  return {
+    storedName,
+    displayName,
+    pageCount: pages.length,
+    editsApplied,
+    dataUrl: `data:application/pdf;base64,${outBytes.toString('base64')}`,
+  }
+}
+
+export async function runCustomPdfScript(input: {
+  filename?: string
+  script: string
+  saveTemplateName?: string
+  uploadedPdfBase64?: string
+}): Promise<{
+  storedName: string
+  displayName: string
+  pageCount: number
+  savedTemplate?: string
+  dataUrl: string
+}> {
+  const dir = await ensureDir()
+  const doc = new jsPDF({ unit: 'pt', format: 'a4', compress: true })
+  const uploadedPdfBytes = input.uploadedPdfBase64
+    ? new Uint8Array(Buffer.from(input.uploadedPdfBase64, 'base64'))
+    : null
+
+  const sandbox = {
+    doc,
+    jsPDF,
+    PDFDocument,
+    StandardFonts,
+    rgb,
+    degrees,
+    uploadedPdfBytes,
+    renderLatexToPng,
+    renderMermaidToPng,
+    Math,
+    JSON,
+    Date,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Uint8Array,
+    Buffer,
+    resultBytes: null as Uint8Array | Buffer | null,
+  }
+
+  const wrapped = `(async () => {\n${input.script}\n})()`
+  const context = vm.createContext(sandbox)
+  const scriptObj = new vm.Script(wrapped)
+  const returned = await Promise.race([
+    Promise.resolve(scriptObj.runInContext(context, { timeout: 6000 })),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Custom PDF script timed out.')), 8000),
+    ),
+  ])
+
+  let pdfBuffer: Buffer
+  const candidate = returned ?? sandbox.resultBytes
+  if (candidate instanceof Uint8Array || Buffer.isBuffer(candidate)) {
+    pdfBuffer = Buffer.from(candidate)
+  } else {
+    pdfBuffer = Buffer.from(doc.output('arraybuffer'))
+  }
+
+  if (pdfBuffer.byteLength < 100) {
+    throw new Error('Custom PDF script produced an empty PDF.')
+  }
+
+  const loaded = await PDFDocument.load(pdfBuffer, { ignoreEncryption: true })
+  const pageCount = loaded.getPageCount()
+
+  let savedTemplate: string | undefined
+  if (input.saveTemplateName && input.saveTemplateName.trim()) {
+    const tplSlug = input.saveTemplateName
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 48)
+    if (tplSlug) {
+      const tplDir = path.join(dir, 'templates')
+      await fs.mkdir(tplDir, { recursive: true })
+      await fs.writeFile(path.join(tplDir, `${tplSlug}.js`), input.script, 'utf8')
+      savedTemplate = `${tplSlug}.js`
+    }
+  }
+
+  const baseSlug =
+    (input.filename || 'custom-document')
+      .toLowerCase()
+      .replace(/\.pdf$/i, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 40) || 'custom-document'
+
+  const storedName = `${baseSlug}-${crypto.randomUUID().slice(0, 6)}.pdf`
+  const displayName = `${baseSlug}.pdf`
+  await fs.writeFile(path.join(dir, storedName), pdfBuffer)
+
+  return {
+    storedName,
+    displayName,
+    pageCount,
+    savedTemplate,
     dataUrl: `data:application/pdf;base64,${pdfBuffer.toString('base64')}`,
   }
 }

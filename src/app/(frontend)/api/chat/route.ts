@@ -4,9 +4,13 @@ import path from 'path'
 import { CORS_HEADERS, corsPreflight } from '@/lib/cors'
 import {
   createPdfFile,
+  editPdfFile,
+  runCustomPdfScript,
   saveDiagramPng,
   saveGeneratedImage,
+  type PdfBoxReplacement,
   type PdfSection,
+  type PdfTextSpanInput,
 } from '@/lib/generated-files'
 
 export async function OPTIONS() {
@@ -45,6 +49,7 @@ const MAX_DOC_TEXT = 180_000
 const MAX_DOCS_PER_MSG = 4
 const MAX_IMAGES_PER_MSG = 4
 const MAX_IMAGE_DATA_LENGTH = 3_600_000
+const MAX_PDF_BASE64_LENGTH = 3_400_000
 const MAX_TOOL_ROUNDS = 4
 const TOTAL_BUDGET_MS = 51_000
 
@@ -54,6 +59,8 @@ type IncomingDocument = {
   pageCount?: number
   sizeBytes?: number
   textContent: string
+  pdfBase64?: string
+  textSpans?: PdfTextSpanInput[]
   truncated?: boolean
 }
 
@@ -182,7 +189,93 @@ const CREATE_PDF_TOOL = {
   },
 }
 
-const ALL_TOOLS = [WEB_SEARCH_TOOL, GENERATE_IMAGE_TOOL, CREATE_DIAGRAM_TOOL, CREATE_PDF_TOOL]
+const EDIT_PDF_TOOL = {
+  type: 'function',
+  function: {
+    name: 'edit_pdf',
+    description:
+      'Modify the user’s uploaded PDF directly in place (preserving all original pages, drawings, CAD sheets, and layout). ALWAYS use this instead of `create_pdf` when the user asks to change, replace, update, or edit text/names/dates in an attached PDF.',
+    parameters: {
+      type: 'object',
+      properties: {
+        filename: {
+          type: 'string',
+          description: 'Output kebab-case filename without extension, e.g. "cad-sheets-ramesh".',
+        },
+        findText: {
+          type: 'string',
+          description:
+            'Exact text to find and replace when the PDF has selectable text spans (case-insensitive).',
+        },
+        replaceText: {
+          type: 'string',
+          description: 'Replacement text for findText.',
+        },
+        replacements: {
+          type: 'array',
+          description:
+            'Explicit percentage-coordinate box replacements for scanned/image-only PDFs (measured from top-left: xPercent 0-100, yPercent 0-100, widthPercent, heightPercent). Omit page to apply to all pages.',
+          items: {
+            type: 'object',
+            properties: {
+              page: { type: 'number' },
+              xPercent: { type: 'number' },
+              yPercent: { type: 'number' },
+              widthPercent: { type: 'number' },
+              heightPercent: { type: 'number' },
+              text: { type: 'string' },
+              fontSize: { type: 'number' },
+              bold: { type: 'boolean' },
+              align: { type: 'string', enum: ['left', 'center'] },
+            },
+            required: ['xPercent', 'yPercent', 'widthPercent', 'heightPercent', 'text'],
+          },
+        },
+      },
+    },
+  },
+}
+
+const GENERATE_CUSTOM_PDF_TOOL = {
+  type: 'function',
+  function: {
+    name: 'generate_custom_pdf',
+    description:
+      'Write and execute a custom JavaScript PDF script using `jsPDF` (`doc`), `PDFDocument` (`pdf-lib`), `StandardFonts`, `rgb`, `uploadedPdfBytes`, `renderLatexToPng`, and `renderMermaidToPng` when `create_pdf` cannot achieve a requested layout (e.g. tables, forms, CAD title blocks, certificates, invoices, custom graphics, or custom multi-page PDF manipulation). Can optionally save the script as a reusable template.',
+    parameters: {
+      type: 'object',
+      properties: {
+        filename: {
+          type: 'string',
+          description: 'Short kebab-case filename without extension.',
+        },
+        title: {
+          type: 'string',
+          description: 'Human-readable PDF title for the card.',
+        },
+        script: {
+          type: 'string',
+          description:
+            'Async JS body. Either draw onto `doc` (pre-created A4 jsPDF instance) or use `PDFDocument` (`const pdf = await PDFDocument.load(uploadedPdfBytes); ... return await pdf.save()`).',
+        },
+        saveTemplateName: {
+          type: 'string',
+          description: 'Optional template slug to save this script for future reuse.',
+        },
+      },
+      required: ['title', 'script'],
+    },
+  },
+}
+
+const ALL_TOOLS = [
+  WEB_SEARCH_TOOL,
+  GENERATE_IMAGE_TOOL,
+  CREATE_DIAGRAM_TOOL,
+  CREATE_PDF_TOOL,
+  EDIT_PDF_TOOL,
+  GENERATE_CUSTOM_PDF_TOOL,
+]
 
 function parsePdfToolArgs(raw: string): {
   filename?: string
@@ -668,12 +761,21 @@ export async function POST(request: Request) {
         if (typeof d.name !== 'string' || typeof d.textContent !== 'string') continue
         const clipped = d.textContent.slice(0, MAX_DOC_TEXT)
         totalText += clipped.length
+        const pdfBase64 =
+          typeof d.pdfBase64 === 'string' && d.pdfBase64.length <= MAX_PDF_BASE64_LENGTH
+            ? d.pdfBase64
+            : undefined
+        const textSpans = Array.isArray(d.textSpans)
+          ? (d.textSpans.slice(0, 1500) as PdfTextSpanInput[])
+          : undefined
         parsedDocs.push({
           name: d.name.slice(0, 160),
           kind: d.kind === 'pdf' ? 'pdf' : 'document',
           pageCount: typeof d.pageCount === 'number' ? d.pageCount : undefined,
           sizeBytes: typeof d.sizeBytes === 'number' ? d.sizeBytes : undefined,
           textContent: clipped,
+          pdfBase64,
+          textSpans,
           truncated: d.truncated === true || d.textContent.length > MAX_DOC_TEXT,
         })
       }
@@ -741,7 +843,9 @@ export async function POST(request: Request) {
         '- `web_search`: Always use this when asked about current events, officeholders, recent news, or live facts. Only embed an `imageUrl` (`![caption](imageUrl)`) when the user is asking about a visual subject, person, place, or photo—never insert unrelated thumbnails on abstract/math/code topics.\n' +
         '- `generate_image`: Use this ONLY for artistic scenes, photos, or artwork—NEVER for diagrams, flowcharts, UML, or text charts.\n' +
         '- `create_diagram`: ALWAYS use this when the user asks for a diagram, flowchart, UML, architecture, or process chart. It renders crisp, 100%-legible PNG diagrams with zero garbled text. Embed the returned URL using `![title](url)`.\n' +
-        '- `create_pdf`: Use this when the user asks to create, export, or generate a PDF document/report/story/notes. Write rich, complete, natural prose in structured `sections`—never put decorative Unicode bars (`━━━`), emojis, `"PAGE 1"` markers, or meta-comments inside the PDF text.\n\n' +
+        '- `create_pdf`: Use this when the user asks to create a new article/notes/report/story PDF from structured `sections`—never put decorative Unicode bars (`━━━`), emojis, `"PAGE 1"` markers, or meta-comments inside the PDF text. NEVER use `create_pdf` to replace or summarize an uploaded PDF when the user asked to edit the uploaded PDF.\n' +
+        '- `edit_pdf`: ALWAYS use this when the user uploads a PDF and asks to edit, modify, or replace a name/text/date/field inside that PDF. It preserves every original page, drawing, CAD sheet, and layout. Use `findText` + `replaceText` when selectable text exists, or inspect the attached page images to provide `replacements` (`xPercent`, `yPercent`, `widthPercent`, `heightPercent`) on scanned/image PDFs.\n' +
+        '- `generate_custom_pdf`: Use this when the user wants a custom-designed PDF layout (tables, forms, title blocks, invoices, certificates, resumes, custom vector graphics) or custom scriptable manipulation of `uploadedPdfBytes` that `create_pdf` cannot express. You can pass `saveTemplateName` to save the script for future reuse.\n\n' +
         'Rich visual formats you can render directly in your response:\n' +
         '1. **Charts / Matplotlib-style plots**: Output a ```chart fenced JSON block:\n' +
         '   ```chart\n' +
@@ -1376,6 +1480,175 @@ export async function POST(request: Request) {
                   })
                 } catch (err) {
                   const msg = err instanceof Error ? err.message : 'PDF creation failed'
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({ error: msg }),
+                  })
+                }
+              } else if (call.name === 'edit_pdf') {
+                const latestPdfDoc = [...messages]
+                  .reverse()
+                  .flatMap((m) => m.documents ?? [])
+                  .find((d) => d.kind === 'pdf' && d.pdfBase64)
+                if (!latestPdfDoc?.pdfBase64) {
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({
+                      error: 'No uploaded PDF bytes available to edit in this conversation.',
+                    }),
+                  })
+                  continue
+                }
+                let args: {
+                  filename?: string
+                  findText?: string
+                  replaceText?: string
+                  replacements?: PdfBoxReplacement[]
+                } = {}
+                try {
+                  args = JSON.parse(call.arguments || '{}') as typeof args
+                } catch {
+                  args = {}
+                }
+                emitStatus('edit_pdf', 'Editing uploaded PDF…', latestPdfDoc.name)
+                emit({ type: 'tool_start', tool: 'create_pdf', query: args.filename || latestPdfDoc.name })
+                try {
+                  const edited = await editPdfFile({
+                    pdfBase64: latestPdfDoc.pdfBase64,
+                    filename: args.filename || latestPdfDoc.name.replace(/\.pdf$/i, '-edited'),
+                    findText: args.findText,
+                    replaceText: args.replaceText,
+                    textSpans: latestPdfDoc.textSpans,
+                    replacements: args.replacements,
+                  })
+                  const url = `/api/files/${edited.storedName}`
+                  createdPdfs.push({
+                    title: edited.displayName,
+                    filename: edited.displayName,
+                    url,
+                    pageCount: edited.pageCount,
+                  })
+                  emit({
+                    type: 'pdf_file',
+                    url,
+                    filename: edited.displayName,
+                    title: edited.displayName,
+                    pageCount: edited.pageCount,
+                    dataUrl: edited.dataUrl,
+                  })
+                  emit({
+                    type: 'tool_result',
+                    tool: 'create_pdf',
+                    query: args.filename || latestPdfDoc.name,
+                    results: [
+                      {
+                        title: `${edited.displayName} (${edited.pageCount} pages, ${edited.editsApplied} edits applied)`,
+                        url,
+                        snippet: 'Original PDF edited in place',
+                        source: 'PDF',
+                      },
+                    ],
+                  })
+                  emitStatus('pdf_ready', 'Finalizing edited PDF…', `${edited.displayName} · ${edited.editsApplied} edits`)
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({
+                      verified: true,
+                      url,
+                      filename: edited.displayName,
+                      pageCount: edited.pageCount,
+                      editsApplied: edited.editsApplied,
+                    }),
+                  })
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : 'PDF editing failed'
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({ error: msg }),
+                  })
+                }
+              } else if (call.name === 'generate_custom_pdf') {
+                let args: {
+                  filename?: string
+                  title?: string
+                  script?: string
+                  saveTemplateName?: string
+                } = {}
+                try {
+                  args = JSON.parse(call.arguments || '{}') as typeof args
+                } catch {
+                  args = {}
+                }
+                if (!args.script?.trim()) {
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({ error: 'Missing script body.' }),
+                  })
+                  continue
+                }
+                const title = (args.title || 'Custom PDF').trim()
+                const latestPdfDoc = [...messages]
+                  .reverse()
+                  .flatMap((m) => m.documents ?? [])
+                  .find((d) => d.kind === 'pdf' && d.pdfBase64)
+                emitStatus('create_pdf', 'Running custom PDF script…', title)
+                emit({ type: 'tool_start', tool: 'create_pdf', query: title })
+                try {
+                  const pdf = await runCustomPdfScript({
+                    filename: args.filename || title,
+                    script: args.script,
+                    saveTemplateName: args.saveTemplateName,
+                    uploadedPdfBase64: latestPdfDoc?.pdfBase64,
+                  })
+                  const url = `/api/files/${pdf.storedName}`
+                  createdPdfs.push({
+                    title,
+                    filename: pdf.displayName,
+                    url,
+                    pageCount: pdf.pageCount,
+                  })
+                  emit({
+                    type: 'pdf_file',
+                    url,
+                    filename: pdf.displayName,
+                    title,
+                    pageCount: pdf.pageCount,
+                    dataUrl: pdf.dataUrl,
+                  })
+                  emit({
+                    type: 'tool_result',
+                    tool: 'create_pdf',
+                    query: title,
+                    results: [
+                      {
+                        title: `${pdf.displayName} (${pdf.pageCount} pages)`,
+                        url,
+                        snippet: pdf.savedTemplate
+                          ? `Generated & saved script template: ${pdf.savedTemplate}`
+                          : 'Custom PDF generated',
+                        source: 'PDF',
+                      },
+                    ],
+                  })
+                  emitStatus('pdf_ready', 'Finalizing custom PDF…', pdf.displayName)
+                  conversation.push({
+                    role: 'tool',
+                    tool_call_id: call.id,
+                    content: JSON.stringify({
+                      verified: true,
+                      url,
+                      filename: pdf.displayName,
+                      pageCount: pdf.pageCount,
+                      savedTemplate: pdf.savedTemplate,
+                    }),
+                  })
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : 'Custom PDF script failed'
                   conversation.push({
                     role: 'tool',
                     tool_call_id: call.id,

@@ -1,3 +1,14 @@
+export type PdfTextSpan = {
+  page: number
+  str: string
+  x: number
+  y: number
+  width: number
+  height: number
+  pageWidth: number
+  pageHeight: number
+}
+
 export type ParsedAttachment = {
   id: string
   kind: 'image' | 'pdf' | 'document'
@@ -10,6 +21,10 @@ export type ParsedAttachment = {
   scannedPageImages?: string[]
   /** Extracted text content for PDFs and text/code/docx documents. */
   textContent?: string
+  /** Raw PDF base64 (for PDFs <= 2.4 MB) so backend edit_pdf can modify the real file. */
+  pdfBase64?: string
+  /** Exact PDF coordinate spans for selectable-text PDFs. */
+  textSpans?: PdfTextSpan[]
   pageCount?: number
   truncated?: boolean
   /** Original raw file Blob for local IndexedDB persistence and in-page viewing. */
@@ -115,21 +130,50 @@ async function parsePdfFile(
   pdfjs.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs'
 
   const buffer = await file.arrayBuffer()
-  const loadingTask = pdfjs.getDocument({ data: new Uint8Array(buffer) })
+  const uint8 = new Uint8Array(buffer)
+  let pdfBase64: string | undefined
+  if (uint8.byteLength <= 2_400_000) {
+    let binary = ''
+    const chunkSize = 0x8000
+    for (let i = 0; i < uint8.length; i += chunkSize) {
+      binary += String.fromCharCode(...uint8.subarray(i, i + chunkSize))
+    }
+    pdfBase64 = btoa(binary)
+  }
+
+  const loadingTask = pdfjs.getDocument({ data: uint8 })
   const pdf = await loadingTask.promise
   const pageCount = pdf.numPages
 
   const pageTexts: string[] = []
+  const textSpans: PdfTextSpan[] = []
   let totalChars = 0
   let truncated = false
 
   for (let p = 1; p <= pageCount; p++) {
     onProgress?.(`Reading PDF (${p}/${pageCount})…`)
     const page = await pdf.getPage(p)
+    const viewport = page.getViewport({ scale: 1 })
     const content = await page.getTextContent()
-    const lineItems = content.items
-      .map((item) => ('str' in item ? item.str : ''))
-      .filter(Boolean)
+    const lineItems: string[] = []
+    for (const item of content.items) {
+      if (!('str' in item) || !item.str) continue
+      lineItems.push(item.str)
+      if (textSpans.length < 1500 && item.str.trim()) {
+        const tx = item.transform
+        const fontHeight = Math.max(8, Math.hypot(tx[2], tx[3]) || item.height || 10)
+        textSpans.push({
+          page: p,
+          str: item.str,
+          x: tx[4],
+          y: tx[5],
+          width: Math.max(6, item.width || item.str.length * fontHeight * 0.5),
+          height: fontHeight,
+          pageWidth: viewport.width,
+          pageHeight: viewport.height,
+        })
+      }
+    }
     const pageText = lineItems.join(' ').replace(/\s+/g, ' ').trim()
     if (pageText) {
       const block = `[Page ${p}]\n${pageText}`
@@ -179,6 +223,8 @@ async function parsePdfFile(
     mimeType: 'application/pdf',
     sizeBytes: file.size,
     pageCount,
+    pdfBase64,
+    textSpans: textSpans.length > 0 ? textSpans : undefined,
     textContent:
       combinedText ||
       `[Scanned PDF: ${file.name}, ${pageCount} pages. Visual page captures attached for inspection.]`,
