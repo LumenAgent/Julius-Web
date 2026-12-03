@@ -14,6 +14,7 @@ import { CameraModal } from './CameraModal'
 import { JuliusBrand } from './JuliusLogo'
 import { RichMessage } from './RichMessage'
 import { copyToClipboard } from '@/lib/copy'
+import { pickBestVoice, prepareSpeechChunks } from '@/lib/speech'
 import {
   formatBytes,
   isSupportedUploadFile,
@@ -1465,33 +1466,102 @@ function Actions({ text, onRegenerate }: { text: string; onRegenerate?: () => vo
   const [copied, setCopied] = useState(false)
   const [speaking, setSpeaking] = useState(false)
   const [vote, setVote] = useState<'up' | 'down' | null>(null)
+  const speechRunId = useRef(0)
+  const pauseTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const buttonClass =
     'rounded-lg p-1.5 text-titanium transition hover:bg-graphite/50 hover:text-alabaster'
+
+  const stopSpeaking = () => {
+    speechRunId.current += 1
+    if (pauseTimer.current) {
+      clearTimeout(pauseTimer.current)
+      pauseTimer.current = null
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel()
+    }
+    setSpeaking(false)
+  }
+
+  useEffect(() => {
+    return () => {
+      speechRunId.current += 1
+      if (pauseTimer.current) clearTimeout(pauseTimer.current)
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel()
+      }
+    }
+  }, [])
 
   const toggleSpeak = () => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return
     if (speaking) {
-      window.speechSynthesis.cancel()
-      setSpeaking(false)
+      stopSpeaking()
       return
     }
-    window.speechSynthesis.cancel()
-    const clean = text.replace(/```[\s\S]*?```/g, ' ').replace(/[#*`$_]/g, '')
-    const utterance = new SpeechSynthesisUtterance(clean)
-    const voices = window.speechSynthesis.getVoices()
-    const femaleVoice =
-      voices.find((v) =>
-        /samantha|victoria|karen|aria|jenny|zira|ava|allison|serena|moira|tessa|female|woman|google us english/i.test(
-          v.name,
-        ),
-      ) ?? voices.find((v) => v.lang.startsWith('en'))
-    if (femaleVoice) utterance.voice = femaleVoice
-    utterance.pitch = 1.05
-    utterance.rate = 1.0
-    utterance.onend = () => setSpeaking(false)
-    utterance.onerror = () => setSpeaking(false)
+
+    const chunks = prepareSpeechChunks(text)
+    if (chunks.length === 0) return
+
+    const synth = window.speechSynthesis
+    const runId = speechRunId.current + 1
+    speechRunId.current = runId
+    if (pauseTimer.current) {
+      clearTimeout(pauseTimer.current)
+      pauseTimer.current = null
+    }
+    synth.cancel()
     setSpeaking(true)
-    window.speechSynthesis.speak(utterance)
+
+    const startPlayback = () => {
+      if (speechRunId.current !== runId) return
+      const voice = pickBestVoice(synth.getVoices())
+      let idx = 0
+
+      const speakNext = () => {
+        if (speechRunId.current !== runId) return
+        if (idx >= chunks.length) {
+          setSpeaking(false)
+          return
+        }
+        const chunk = chunks[idx++]
+        const utterance = new SpeechSynthesisUtterance(chunk.text)
+        if (voice) utterance.voice = voice
+        utterance.lang = voice?.lang || 'en-US'
+        utterance.pitch = 1.0
+        utterance.rate = 0.98
+        utterance.onend = () => {
+          if (speechRunId.current !== runId) return
+          if (idx >= chunks.length) {
+            setSpeaking(false)
+            return
+          }
+          pauseTimer.current = setTimeout(speakNext, chunk.pauseAfterMs)
+        }
+        utterance.onerror = () => {
+          if (speechRunId.current !== runId) return
+          setSpeaking(false)
+        }
+        synth.speak(utterance)
+      }
+
+      speakNext()
+    }
+
+    // Small delay after cancel() prevents Chrome/Safari from dropping the first utterance
+    if (synth.getVoices().length === 0) {
+      let started = false
+      const onVoices = () => {
+        if (started) return
+        started = true
+        synth.removeEventListener?.('voiceschanged', onVoices)
+        startPlayback()
+      }
+      synth.addEventListener?.('voiceschanged', onVoices)
+      pauseTimer.current = setTimeout(onVoices, 120)
+    } else {
+      pauseTimer.current = setTimeout(startPlayback, 45)
+    }
   }
 
   return (
